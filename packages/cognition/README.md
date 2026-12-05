@@ -17,25 +17,29 @@
 
 ## Install
 
-v2 loads directories, and one entry is one plugin with one id. Cognition ships
-three ids, so it takes three entries:
+OpenCode v2 loads directories, and one entry is one plugin with one id.
+Cognition ships three ids, so it takes three entries — the same three that
+`sffmc init` writes:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
 {
   "plugins": [
-    "file:///path/to/SFFMC/packages/cognition/src/max-mode/src",
-    "file:///path/to/SFFMC/packages/cognition/src/compose/src",
-    "file:///path/to/SFFMC/packages/cognition/src/health/src"
+    "/path/to/SFFMC/packages/cognition/src/max-mode/src",
+    "/path/to/SFFMC/packages/cognition/src/compose/src",
+    "/path/to/SFFMC/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Each target is the plugin root: the loader reads `index.ts` from it, and that
-file default-exports `Plugin.define`. `packages/cognition/src/index.ts` is an
-aggregator (named exports only) and is not a loadable entry. There is no
-package-level entry either — `@sffmc/cognition` has no single server part, so
-the npm package name cannot go in `plugins[]` as one item.
+Each target is a plugin directory: the loader reads `index.ts` (or
+`server.ts`) from it, and that file default-exports `Plugin.define`. A path to
+a file is skipped with a log warning. `packages/cognition/src/index.ts` is an
+aggregator (named exports only) and is not a loadable entry, and neither is the
+package root `packages/cognition` for the same reason. Listing
+`@sffmc/cognition` by name does not work either: a non-absolute entry is
+treated as an npm package to install, and one package can only expose one
+plugin entrypoint — while this one needs three.
 
 ## Skills
 

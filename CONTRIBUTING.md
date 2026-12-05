@@ -28,6 +28,10 @@ cat > package.json <<'EOF'
   "version": "0.1.0",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
   "scripts": { "test": "bun test", "build": "tsc --noEmit" },
   "license": "MIT"
 }
@@ -93,8 +97,8 @@ Bypass with `git commit --no-verify` (use sparingly - CI will catch it later if 
 ## Local development install
 
 End users should follow the one-liner in [`docs/install.md`](docs/install.md).
-Contributors who want hot-reload of their in-progress edits should clone
-manually and add `file://` entries pointing at their working copy:
+Contributors who want their in-progress edits loaded should clone manually and
+point the `plugins` entries at their working copy:
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/dev/sffmc
@@ -102,23 +106,26 @@ cd ~/dev/sffmc
 bun install
 ```
 
-Then add the 3 composite plugin paths to `~/.config/opencode/opencode.json`:
+Then add the plugin directories to `~/.config/opencode/opencode.json`. OpenCode
+v2 entries are **directories** whose `index.ts` default-exports a plugin; a
+file path is skipped with a warning, and cognition takes three entries because
+it ships three plugin ids:
 
 ```jsonc
 {
   "plugins": [
-    "file:///home/you/dev/sffmc/packages/safety/src",
-    "file:///home/you/dev/sffmc/packages/memory/src",
-    "file:///home/you/dev/sffmc/packages/runtime/src",
-    "file:///home/you/dev/sffmc/packages/cognition/src/max-mode/src",
-    "file:///home/you/dev/sffmc/packages/cognition/src/compose/src",
-    "file:///home/you/dev/sffmc/packages/cognition/src/health/src"
+    "/home/you/dev/sffmc/packages/safety/src",
+    "/home/you/dev/sffmc/packages/memory/src",
+    "/home/you/dev/sffmc/packages/runtime/src",
+    "/home/you/dev/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/dev/sffmc/packages/cognition/src/compose/src",
+    "/home/you/dev/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Restart OpenCode. Your local TypeScript changes hot-reload on the next
-OpenCode restart.
+`./bin/sffmc init --yes` writes exactly this for whatever directory you cloned
+into. Restart OpenCode to load your TypeScript changes.
 
 ## Testing plugin changes locally
 

@@ -119,7 +119,7 @@ FTS5-поиск, checkpoint-журналирование, dream-консолид
 | [`@sffmc/safety`](./packages/safety) | Watchdog, safety gates, auto-max | **Composite** plugin | ![npm](https://img.shields.io/npm/v/@sffmc/safety?color=f59e0b) |
 | [`@sffmc/utilities`](./packages/utilities) | Общий SDK — config, event-bus, hooks, paths | Library (без plugin slot) | ![npm](https://img.shields.io/npm/v/@sffmc/utilities?color=f59e0b) |
 
-> **Composite** плагины могут читать состояние других SFFMC-плагинов, но писать только в свой слот. `utilities` потребляется остальными четырьмя и никогда не появляется в твоём `plugin` массиве.
+> **Composite** плагины могут читать состояние других SFFMC-плагинов, но писать только в свой слот. `utilities` потребляется остальными четырьмя и никогда не появляется в твоём массиве `plugins`.
 
 ---
 
@@ -127,24 +127,37 @@ FTS5-поиск, checkpoint-журналирование, dream-консолид
 
 Выбери способ установки, который тебе подходит:
 
-### Вариант A — npm (самый простой)
+### Вариант A — `sffmc init` (самый простой)
+
+Склонируй репо и дай CLI прописать конфиг:
 
 ```bash
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install
+./bin/sffmc init --yes
 ```
 
-Добавь четыре плагина в `~/.config/opencode/opencode.json` (порядок важен — composites первыми):
+OpenCode v2 читает ключ `plugins`, и каждая запись — **директория**, чей
+`index.ts` экспортирует плагин по умолчанию. `init` дописывает шесть записей:
+safety, memory, runtime и cognition трижды, потому что у cognition три
+независимых plugin id:
 
 ```jsonc
 {
-  "plugin": [
-    "@sffmc/safety",    // composite: ловит деструктивные операции
-    "@sffmc/memory",    // composite: подгружает прошлый контекст
-    "@sffmc/runtime",   // standalone: workflow engine
-    "@sffmc/cognition"  // standalone: max-mode рассуждения
+  "plugins": [
+    "/home/you/.sffmc/plugins/sffmc/packages/safety/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/memory/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/runtime/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/compose/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
+
+Путь к файлу (`.../src/index.ts`) v2 молча пропускает, а установка npm-пакетов
+по имени пока не работает: в опубликованных тарболах зависимость объявлена как
+`workspace:*`. Подробности — в [docs/install.md](./docs/install.md).
 
 Перезапусти OpenCode. Проверь установку:
 
@@ -164,14 +177,14 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-Скрипт клонирует репо, запускает `sffmc init` и правит `opencode.json` за тебя. Целевую ветку можно переопределить через `SFFMC_VERSION=v0.16.3`.
+Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Целевую ветку можно переопределить через `SFFMC_VERSION=v0.16.3`.
 
 ### Вариант C — из исходников
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
 cd ~/.sffmc/plugins/sffmc
-./install.sh
+./install.sh          # bun install + sffmc init
 ```
 
 > 📖 **Полный гайд** (пиннинг версий, troubleshooting, платформенные заметки):
@@ -185,12 +198,12 @@ cd ~/.sffmc/plugins/sffmc
 
 | Команда | Что делает |
 |---|---|
-| `sffmc init` | Ре-синк `opencode.json` с 4 плагинами |
-| `sffmc init --all` | Установить все 5 пакетов (включая `utilities` library) |
+| `sffmc init` | Ре-синк `opencode.json` со всеми четырьмя пакетами плагинов (шесть записей-директорий) |
+| `sffmc init --all` | Тот же набор — все устанавливаемые пакеты плагинов (`utilities` — библиотека) |
 | `sffmc init --yes` | Пропустить подтверждение |
 | `sffmc update` | `git pull` + повторный `init` |
 | `sffmc doctor` | Запустить 9-check диагностику |
-| `sffmc uninstall` | Удалить все SFFMC-записи из `opencode.json` |
+| `sffmc uninstall` | Удалить все SFFMC-записи из `plugins` |
 
 > 💡 Запускай `sffmc doctor` после любого апгрейда OpenCode — он ловит проблемы с порядком загрузки плагинов, пропавшие зависимости и config-drift.
 
@@ -263,20 +276,22 @@ bun run precommit   # запускает гейты 1–6 локально пе�
 
 См. [CONTRIBUTING.md](./CONTRIBUTING.md) для референса plugin SDK, hook-категорий и архитектурных решений.
 
-**Локальный dev-флоу** — клонируй репо, затем добавь `file://`-записи в свой `opencode.json`, указывающие на твою рабочую копию:
+**Локальный dev-флоу** — клонируй репо, прогони `bun install`, затем направь записи `plugins` на директории плагинов своей рабочей копии:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/sffmc/packages/safety",
-    "file:///path/to/sffmc/packages/memory",
-    "file:///path/to/sffmc/packages/runtime",
-    "file:///path/to/sffmc/packages/cognition"
+  "plugins": [
+    "/path/to/sffmc/packages/safety/src",
+    "/path/to/sffmc/packages/memory/src",
+    "/path/to/sffmc/packages/runtime/src",
+    "/path/to/sffmc/packages/cognition/src/max-mode/src",
+    "/path/to/sffmc/packages/cognition/src/compose/src",
+    "/path/to/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Твои правки hot-reload-ятся — не нужно переустанавливать.
+Перезапусти OpenCode, чтобы подхватить правки, — переустанавливать не нужно.
 
 ---
 

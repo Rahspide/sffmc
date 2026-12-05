@@ -119,7 +119,7 @@ Generate N parallel candidates, pick the best with an LLM-as-judge. Higher quali
 | [`@sffmc/safety`](./packages/safety) | Watchdog, safety gates, auto-max | **Composite** plugin | ![npm](https://img.shields.io/npm/v/@sffmc/safety?color=f59e0b) |
 | [`@sffmc/utilities`](./packages/utilities) | Shared SDK — config, event-bus, hooks, paths | Library (no plugin slot) | ![npm](https://img.shields.io/npm/v/@sffmc/utilities?color=f59e0b) |
 
-> **Composite** plugins can read state from other SFFMC plugins but only write to their own slot. `utilities` is consumed by the other four and never appears in your `plugin` array.
+> **Composite** plugins can read state from other SFFMC plugins but only write to their own slot. `utilities` is consumed by the other four and never appears in your `plugins` array.
 
 ---
 
@@ -127,24 +127,37 @@ Generate N parallel candidates, pick the best with an LLM-as-judge. Higher quali
 
 Pick the install path that fits you best:
 
-### Option A — npm (simplest)
+### Option A — `sffmc init` (simplest)
+
+Clone the repo and let the CLI write the config:
 
 ```bash
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install
+./bin/sffmc init --yes
 ```
 
-Then add the four plugins to `~/.config/opencode/opencode.json` (the order matters — composites first):
+OpenCode v2 reads the `plugins` key and every entry is a **directory** whose
+`index.ts` default-exports a plugin. `init` appends six of them — safety,
+memory, runtime, and cognition three times, because cognition ships three
+plugin ids:
 
 ```jsonc
 {
-  "plugin": [
-    "@sffmc/safety",    // composite: catches destructive ops
-    "@sffmc/memory",    // composite: loads past context
-    "@sffmc/runtime",   // standalone: workflow engine
-    "@sffmc/cognition"  // standalone: max-mode reasoning
+  "plugins": [
+    "/home/you/.sffmc/plugins/sffmc/packages/safety/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/memory/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/runtime/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/compose/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
+
+A file path (`.../src/index.ts`) is silently skipped by v2, and installing the
+npm packages by name does not work yet — the published tarballs still carry a
+`workspace:*` dependency. See [docs/install.md](./docs/install.md).
 
 Restart OpenCode. Verify the install:
 
@@ -171,7 +184,7 @@ The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
 cd ~/.sffmc/plugins/sffmc
-./install.sh
+./install.sh          # bun install + sffmc init
 ```
 
 > 📖 **Full install guide** (version pinning, troubleshooting, platform notes):
@@ -185,12 +198,12 @@ Every install ships a `sffmc` binary:
 
 | Command | What it does |
 |---|---|
-| `sffmc init` | Re-sync `opencode.json` with the 4 plugins |
-| `sffmc init --all` | Install all 5 packages (including `utilities` library) |
+| `sffmc init` | Re-sync `opencode.json` with all four plugin packages (six directory entries) |
+| `sffmc init --all` | Same set — every installable plugin package (`utilities` is a library) |
 | `sffmc init --yes` | Skip the confirmation prompt |
 | `sffmc update` | `git pull` + re-run `init` |
 | `sffmc doctor` | Run the 9-check diagnostic |
-| `sffmc uninstall` | Remove all SFFMC entries from `opencode.json` |
+| `sffmc uninstall` | Remove all SFFMC entries from `plugins` |
 
 > 💡 Run `sffmc doctor` after any OpenCode upgrade — it catches plugin loading order issues, missing dependencies, and config drift.
 
@@ -267,20 +280,22 @@ bun run precommit   # runs gates 1–6 locally before push
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the plugin SDK reference, hook categories, and architectural decisions.
 
-**Local dev workflow** — clone the repo, then add `file://` entries to your `opencode.json` pointing at your working copy:
+**Local dev workflow** — clone the repo, run `bun install`, then point the `plugins` entries at your working copy's plugin directories:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/sffmc/packages/safety",
-    "file:///path/to/sffmc/packages/memory",
-    "file:///path/to/sffmc/packages/runtime",
-    "file:///path/to/sffmc/packages/cognition"
+  "plugins": [
+    "/path/to/sffmc/packages/safety/src",
+    "/path/to/sffmc/packages/memory/src",
+    "/path/to/sffmc/packages/runtime/src",
+    "/path/to/sffmc/packages/cognition/src/max-mode/src",
+    "/path/to/sffmc/packages/cognition/src/compose/src",
+    "/path/to/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Your edits hot-reload — no need to re-run the installer.
+Restart OpenCode to pick up edits — no need to re-run the installer.
 
 ---
 

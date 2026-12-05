@@ -4,12 +4,23 @@ All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 
 ## Unreleased
 
+### Added
+
+- **Packages declare `exports`.** Every package manifest now maps `.` to `./src/index.ts` (plus `./package.json`). A package root can therefore serve as a plugin directory: the v2 loader resolves `name` + `exports` to that file, and no consumer needs a deep import into `src/`.
+
 ### Changed
 
+- **`sffmc init` writes the OpenCode v2 config shape.** The CLI now emits the `plugins` key with absolute plugin **directories** (a file path is skipped by the v2 loader), and expands cognition into its three plugin ids: `max-mode`, `compose`, `health`. Entries may also be `{"package": ..., "options": {...}}`; those are preserved. Re-running `init` is a no-op, the previous config is backed up before a write, stale v1 `src/index.ts` entries are replaced, and `$OPENCODE_CONFIG` overrides auto-detection. The same changes apply to `bin/sffmc.ps1`.
+- **Install scripts install workspace dependencies.** `install.sh` and `install.ps1` run `bun install --frozen-lockfile` after cloning or updating; without it a fresh clone cannot resolve `valibot`, `yaml`, `chokidar`, `quickjs-emscripten` or `@sffmc/utilities`, and no plugin loads.
+- **Install documentation matches the v2 loader.** `docs/install.md`, `docs/getting-started.md`, `CONTRIBUTING.md`, the READMEs and `packages/cognition/README.md` describe directories rather than files, the `plugins` key, the three cognition entries, and the current limit of installing by npm package name: published tarballs still declare `"@sffmc/utilities": "workspace:*"`, which npm rejects.
 - **@sffmc/safety: native OpenCode v2 support.** Safety now loads as one `Plugin.define({ id, setup })` plugin with four features: rules, watchdog, auto-max, and log-whitelist. Users who need the v1 entry should use the published v0.16.5 release.
 - **@sffmc/safety: fail-closed rules and explicit ask handling.** The tool-before gate evaluates the actual tool input and remains authoritative on deny. Permission evaluation sees the permission action and resources, not the original tool arguments; when that context is insufficient for a restrictive policy, the request is denied. An `ask` verdict is raised through the host permission prompt. Safety cannot guarantee a global deny ceiling if another plugin overwrites `permission.effect`.
 - **@sffmc/safety: EOS-token stripping removed in v2.** OpenCode v2 has no supported post-generation hook that can edit finished assistant text, so the stripper cannot run. Users who need it should use the published v0.16.5 release.
 - **@sffmc/safety: log-whitelist filters tool outputs; assistant-text observation is read-only.** Tool outputs are still filtered before they reach the model. The old finished-text rewrite is replaced by a `session.text.ended` observer that filters only this plugin's own logging and counting; it does not rewrite persisted assistant text.
+
+### Removed
+
+- **`NoLLMClientError` removed from `@sffmc/utilities`.** Nothing has thrown or caught it since the v2 generate API replaced `client.session.message()`, so the class and its barrel export are gone.
 
 ## v0.16.5 (2026-08-22)
 
