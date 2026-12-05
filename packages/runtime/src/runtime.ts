@@ -35,7 +35,7 @@ import type {
 } from "./types.ts"
 import type { RuntimeServices } from "./runtime-services.ts"
 import { SCRIPT_DEADLINE_MS, getMaxConcurrentAgents } from "./constants.ts"
-import { type RichPluginContext, createLogger } from "@sffmc/utilities"
+import { createLogger } from "@sffmc/utilities"
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -72,11 +72,56 @@ function resolveOutcomesCacheSize(): number {
 }
 
 // ---------------------------------------------------------------------------
-// Plugin context type (extends shared with WorkflowConfig constraint)
+// Plugin context — the runtime-facing port over the v2 plugin context
+//
+// The engine never touches the OpenCode SDK directly. `index.ts` adapts the
+// v2 `Plugin.Context` onto this port and tests construct it by hand. Every
+// field is optional, so a bare `{}` still yields the documented no-LLM and
+// fail-closed MCP fallbacks.
 // ---------------------------------------------------------------------------
 
-export type PluginContext = RichPluginContext & {
+/** Model reference accepted by the v2 `experimental.generate.text` call. */
+export interface GenerateModelRef {
+  readonly id: string
+  readonly providerID: string
+  readonly variant?: string
+}
+
+/** One stateless generation request: a single composed prompt. */
+export interface GenerateArgs {
+  readonly prompt: string
+  /** Parsed `provider/id` from `agent(..., { model })`; absent → host default. */
+  readonly model?: GenerateModelRef
+}
+
+/** Generation result. `experimental.generate.text` returns `{ text }` only;
+ *  `tokens` and `structured` stay optional so a host adapter that reports
+ *  them keeps the engine's token accounting and schema extraction intact. */
+export interface GenerateResult {
+  readonly text: string
+  readonly tokens?: { readonly input?: number; readonly output?: number }
+  readonly structured?: unknown
+}
+
+export type GenerateFn = (args: GenerateArgs) => Promise<GenerateResult>
+
+/** Host tool inventory — `ctx.tool.list()` narrowed to the tool names the
+ *  MCP bridge hands to the sandbox. */
+export type ToolListFn = () => Promise<readonly string[]>
+
+/** Host tool dispatch. The v2 plugin context exposes no such surface to a
+ *  plugin (a plugin calls tools only from inside its own tool execute
+ *  context), so `index.ts` leaves this unset and `McpDispatcher` fails
+ *  closed until wave 2e wires a real bridge. */
+export type ToolCallFn = (name: string, args: JsonValue) => Promise<JsonValue>
+
+export interface PluginContext {
+  /** `ctx.options` narrowed to the workflow keys the engine reads — the
+   *  fallback behind `workflow.yaml` (see `RuntimeConfig.resolve()`). */
   config?: Partial<WorkflowConfig>
+  generate?: GenerateFn
+  toolList?: ToolListFn
+  toolCall?: ToolCallFn
 }
 
 // ---------------------------------------------------------------------------

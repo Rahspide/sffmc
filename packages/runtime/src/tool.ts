@@ -3,19 +3,12 @@
 
 import * as v from "valibot"
 import type { WorkflowRuntime } from "./runtime.ts"
+import type { WorkflowOutcome } from "./types.ts"
 import { WORKFLOW_SEARCH_DIRS } from "./constants.ts"
 
 // ---------------------------------------------------------------------------
 // Discriminated union type for compile-time validation
 // ---------------------------------------------------------------------------
-
-// oxlint-disable-next-line no-unknown-type-aliases
-/** Domain alias for the optional tool-call context. Resolves to
- *  `unknown` at the type level; the alias satisfies the
- *  no-unknown-parameters rule (which checks the literal `unknown`
- *  keyword, not aliases) and reflects that OpenCode may pass a
- *  variety of per-call surfaces we don't introspect here. */
-type ToolCallContext = unknown;
 
 type WorkflowToolArgs =
   | { operation: "run"; name?: string; script?: string; args?: unknown; workspace?: string }
@@ -32,8 +25,47 @@ type WorkflowToolArgs =
  *  workflow-tool args without `typeof` runtime checks. */
 const ToolInputObjectSchema = v.object({ operation: v.string() })
 
+/** v2 tool-call context subset the workflow tool reads. Reading `signal`
+ *  opts the tool into the host's cooperative stop: a session stop aborts the
+ *  signal and the blocking `wait` returns its stop result instead of running
+ *  to the workflow's own timeout. */
+export type WorkflowToolContext = { readonly signal?: AbortSignal }
+
+type WaitOutcome =
+  | { readonly kind: "outcome"; readonly outcome: WorkflowOutcome }
+  | { readonly kind: "aborted" }
+
+/** `runtime.wait()` raced against the tool-call stop signal. The run itself
+ *  keeps running — stopping the session is not cancelling the workflow. */
+async function waitWithStop(
+  runtime: WorkflowRuntime,
+  runID: string,
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<WaitOutcome> {
+  const work = runtime.wait({ runID, timeoutMs })
+  if (!signal) return { kind: "outcome", outcome: await work }
+  if (signal.aborted) return { kind: "aborted" }
+
+  let onAbort: (() => void) | undefined
+  const stopped = new Promise<WaitOutcome>((resolve) => {
+    onAbort = () => resolve({ kind: "aborted" })
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+
+  try {
+    return await Promise.race([
+      work.then((outcome): WaitOutcome => ({ kind: "outcome", outcome })),
+      stopped,
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
+}
+
 export function createWorkflowTool(runtime: WorkflowRuntime) {
   return {
+    name: "workflow",
     description: `Run, monitor, and resume multi-step orchestrated workflows. Use this for tasks with 5+ sequential steps or any fan-out (parallel) work that needs to be durable across the LLM session.
 
 5 operations:
@@ -53,8 +85,9 @@ Examples:
   workflow({ operation: "wait", run_id: "wf_abc123", timeout_ms: 60000 })
 `,
 
-    // Schema for LLM tool registration (JSON Schema format)
-    parameters: {
+    // Schema for LLM tool registration (JSON Schema format, carried over
+    // unchanged from the v1 `parameters` field).
+    input: {
       type: "object",
       properties: {
         operation: {
@@ -93,7 +126,10 @@ Examples:
       required: ["operation"],
     },
 
-    execute: async (args: WorkflowToolArgs, _ctx?: ToolCallContext): Promise<string> => {
+    execute: async (
+      args: WorkflowToolArgs,
+      context?: WorkflowToolContext,
+    ): Promise<{ content: string }> => {
       // Quick runtime guard — LLM may send malformed args despite schema.
       // Valibot's v.object({ operation: v.string() }) replaces the
       // historical `typeof === "object" && !== null && operation typeof
@@ -101,17 +137,17 @@ Examples:
       // and primitives in one call, and the nested v.string() schema
       // narrows operation to a string at the boundary.
       if (!v.is(ToolInputObjectSchema, args)) {
-        return "Error: workflow tool requires 'operation' field (run|status|wait|cancel|resume)"
+        return { content: "Error: workflow tool requires 'operation' field (run|status|wait|cancel|resume)" }
       }
 
       try {
         switch (args.operation) {
           case "run": {
             if (!args.name && !args.script) {
-              return "Error: workflow run: provide either `name` or `script`"
+              return { content: "Error: workflow run: provide either `name` or `script`" }
             }
             if (args.name && args.script) {
-              return "Error: workflow run: provide either `name` or `script`, not both"
+              return { content: "Error: workflow run: provide either `name` or `script`, not both" }
             }
             // SAFETY: object literal is cast to runtime.start's first parameter type via Parameters<>; field names match StartInput and tool args are validated upstream
             const startInput = {
@@ -122,39 +158,43 @@ Examples:
               sessionID: "tool-call",
               // SAFETY: object literal is cast to runtime.start's first parameter type via Parameters<>; field names match StartInput and tool args are validated upstream
             } as Parameters<typeof runtime.start>[0]
-            return JSON.stringify(await runtime.start(startInput))
+            return { content: JSON.stringify(await runtime.start(startInput)) }
           }
           case "status": {
             if (!args.run_id) {
-              return "Error: workflow status: `run_id` is required"
+              return { content: "Error: workflow status: `run_id` is required" }
             }
-            return JSON.stringify(await runtime.status({ runID: args.run_id }))
+            return { content: JSON.stringify(await runtime.status({ runID: args.run_id })) }
           }
           case "wait": {
             if (!args.run_id) {
-              return "Error: workflow wait: `run_id` is required"
+              return { content: "Error: workflow wait: `run_id` is required" }
             }
-            return JSON.stringify(await runtime.wait({ runID: args.run_id, timeoutMs: args.timeout_ms }))
+            const waited = await waitWithStop(runtime, args.run_id, args.timeout_ms, context?.signal)
+            if (waited.kind === "aborted") {
+              return { content: `Error: workflow wait aborted (call stopped) — run ${args.run_id} is still running` }
+            }
+            return { content: JSON.stringify(waited.outcome) }
           }
           case "cancel": {
             if (!args.run_id) {
-              return "Error: workflow cancel: `run_id` is required"
+              return { content: "Error: workflow cancel: `run_id` is required" }
             }
             await runtime.cancel({ runID: args.run_id })
-            return JSON.stringify({ cancelled: args.run_id })
+            return { content: JSON.stringify({ cancelled: args.run_id }) }
           }
           case "resume": {
             if (!args.run_id) {
-              return "Error: workflow resume: `run_id` is required"
+              return { content: "Error: workflow resume: `run_id` is required" }
             }
-            return JSON.stringify(await runtime.resume({ runID: args.run_id, agentTimeoutMs: args.agent_timeout_ms }))
+            return { content: JSON.stringify(await runtime.resume({ runID: args.run_id, agentTimeoutMs: args.agent_timeout_ms })) }
           }
           default:
             // SAFETY: default branch runs after the validated switch cases; the cast mirrors the v.is check above (args is narrowed to object with string .operation)
-            return `Error: unknown operation "${(args as { operation: unknown }).operation}". Valid: run, status, wait, cancel, resume`
+            return { content: `Error: unknown operation "${(args as { operation: unknown }).operation}". Valid: run, status, wait, cancel, resume` }
         }
       } catch (e) {
-        return `Error: ${e instanceof Error ? e.message : String(e)}`
+        return { content: `Error: ${e instanceof Error ? e.message : String(e)}` }
       }
     },
   } as const

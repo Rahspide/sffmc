@@ -37,13 +37,6 @@ function makeMockCtx(): PluginContext {
   // SAFETY: test fixture; the entire `as PluginContext` cast on the return value is the documented escape hatch for the partial PluginContext fixture (only the supplied subset of optional fields is exercised)
   return {
     config: undefined,
-    // SAFETY: test fixture; `as any` is the documented escape hatch for the minimal client stub (no methods are called from ctx.client in DI tests)
-    client: {} as any,
-    directory: "/tmp",
-    // SAFETY: test fixture; `as any` is the documented escape hatch for the minimal workspace stub (not exercised by DI tests)
-    workspace: {} as any,
-    // SAFETY: test fixture; `as any` is the documented escape hatch for the minimal shell-escape stub (not exercised by DI tests)
-    $: {} as any,
   // SAFETY: test fixture; `as PluginContext` is the documented escape hatch for the partial PluginContext fixture — only the supplied subset of optional fields is exercised
   } as PluginContext
 }

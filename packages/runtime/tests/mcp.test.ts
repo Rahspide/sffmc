@@ -10,8 +10,10 @@
 //      mcp.list() / mcp.call(name, args) and the values pass through the
 //      PRELUDE-injected host functions.
 //
-// Tests use the same makeToolsSpyCtx pattern from test-utils.ts when
-// inspecting the wire shape that callLLM forwards to the SDK.
+// wave 2c: discovery + dispatch read the engine's PluginContext port
+// (`toolList` / `toolCall`). The production v2 adapter supplies `toolList`
+// and leaves `toolCall` unset, so dispatch fails closed until wave 2e; the
+// dispatch tests below wire `toolCall` by hand to keep that path covered.
 
 import { describe, test, expect, afterAll } from "bun:test"
 import { tmpdir } from "node:os"
@@ -34,7 +36,6 @@ import {
 } from "../src/mcp"
 import type { JsonValue } from "../src/runs.ts"
 import { WorkflowPersistence } from "../src/persistence"
-import { makeToolsSpyCtx } from "./test-utils"
 import { callLLM } from "../src/llm-call"
 
 afterAll(() => {
@@ -46,10 +47,9 @@ afterAll(() => {
 // ===========================================================================
 
 describe("mcp.ts: resolveInheritedTools", () => {
-  test("undefined → preserves legacy 'INHERIT' literal path", async () => {
-    // Backward-compat: when the script does not pass `tools`, the SDK
-    // receives the literal "INHERIT" sentinel so it can resolve against its
-    // actor row (MiMo-Code pattern, actor/schema.ts:19).
+  test("undefined → preserves 'INHERIT' literal", async () => {
+    // When the script does not pass `tools`, the literal "INHERIT" sentinel
+    // comes back unchanged.
     const ctx: PluginContext = { config: {} }
     const result = await resolveInheritedTools(undefined, ctx)
     expect(result).toBe("INHERIT")
@@ -64,78 +64,47 @@ describe("mcp.ts: resolveInheritedTools", () => {
     expect(result).not.toBe(input)
   })
 
-  test("'INHERIT' → resolves to ctx.tools array when present", async () => {
-    // Parent SDK has pre-resolved the tool list and exposed it on ctx.tools.
-    // resolveInheritedTools should return those exact names.
-    // SAFETY: test fixture; partial ctx object with only `config` + `tools` to exercise the Source 1 (ctx.tools) resolution path; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
+  test("'INHERIT' → resolves to the toolList port when present", async () => {
+    const ctx: PluginContext = {
       config: {},
-      tools: ["mcp__filesystem__read", "mcp__git__status"],
-    } as PluginContext
+      toolList: async () => ["mcp__filesystem__read", "mcp__git__status"],
+    }
     const result = await resolveInheritedTools("INHERIT", ctx)
     expect(result).toEqual(["mcp__filesystem__read", "mcp__git__status"])
   })
 
-  test("'INHERIT' → falls back to literal when parent surface unknown", async () => {
-    // Parent has neither ctx.tools nor ctx.client.tool.list(). The runtime
-    // must NOT silently drop MCP access — instead it returns the literal
-    // "INHERIT" so the SDK itself resolves it against the actor row.
+  test("'INHERIT' → falls back to literal when the port is absent", async () => {
+    // Without a discovery surface the runtime must NOT silently drop MCP
+    // access — it returns the literal "INHERIT" instead.
     const ctx: PluginContext = { config: {} }
     const result = await resolveInheritedTools("INHERIT", ctx)
     expect(result).toBe("INHERIT")
   })
 
-  test("'INHERIT' → resolves via ctx.client.tool.list() when ctx.tools absent", async () => {
-    const listCalls: Array<void> = []
-    // SAFETY: test fixture; partial ctx with only the `client.tool.list()` surface to exercise the Source 2 (SDK method) resolution path; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
+  test("'INHERIT' → toolList rejection → fall back to literal", async () => {
+    // When the host surface throws, log + fall back rather than crash.
+    const ctx: PluginContext = {
       config: {},
-      client: {
-        tool: {
-          list: async () => {
-            listCalls.push(undefined)
-            return ["tool_a", "tool_b"]
-          },
-        },
+      toolList: async () => {
+        throw new Error("SDK offline")
       },
-    } as PluginContext
-    const result = await resolveInheritedTools("INHERIT", ctx)
-    expect(result).toEqual(["tool_a", "tool_b"])
-    expect(listCalls.length).toBe(1)
-  })
-
-  test("'INHERIT' → ctx.client.tool.list() rejection → fall back to literal", async () => {
-    // When the SDK surface throws, log + fall back rather than crash.
-    // The bridge must remain operational even if discovery is broken.
-    // SAFETY: test fixture; partial ctx with throwing `client.tool.list()` to exercise the SDK-rejection fallback path; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
-      config: {},
-      client: {
-        tool: {
-          list: async () => {
-            throw new Error("SDK offline")
-          },
-        },
-      },
-    } as PluginContext
+    }
     const result = await resolveInheritedTools("INHERIT", ctx)
     expect(result).toBe("INHERIT")
   })
 
-  test("discoverParentTools extracts keys from object-form ctx.tools", async () => {
-    // Some SDK versions expose tools as {name: descriptor} rather than an
-    // array. The bridge must accept both shapes.
-    // SAFETY: test fixture; object-form ctx.tools to exercise the Source 1 object-form resolution path; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
-      config: {},
-      tools: {
-        mcp__fs__read: { description: "..." },
-        mcp__git__status: { description: "..." },
-      },
-    } as PluginContext
+  test("discoverParentTools copies the tool names", async () => {
+    const names = ["mcp__fs__read", "mcp__git__status"]
+    const ctx: PluginContext = { config: {}, toolList: async () => names }
     const result = await discoverParentTools(ctx)
-    expect(result).not.toBeNull()
-    expect(result!.sort()).toEqual(["mcp__fs__read", "mcp__git__status"].sort())
+    expect(result).toEqual(names)
+    // Copied, not the host's own array.
+    expect(result).not.toBe(names)
+  })
+
+  test("discoverParentTools → null when no port is wired", async () => {
+    const ctx: PluginContext = { config: {} }
+    expect(await discoverParentTools(ctx)).toBeNull()
   })
 })
 
@@ -372,59 +341,27 @@ describe("mcp.ts: makeMcpPrimitives dispatch", () => {
 // D) End-to-end through WorkflowRuntime — callLLM forwards resolved tools
 // ===========================================================================
 
-describe("WorkflowRuntime.callLLM with INHERIT", () => {
-  test("opts.tools === 'INHERIT' → resolved against ctx.tools array", async () => {
-    // Call callLLM directly (it's a module-level function in
-    // ../src/llm-call.ts since the v0.16.0 refactor; the runtime injects
-    // it into AgentPrimitive). The spy captures every forwarded
-    // `session.message` call so we can assert on the resolved tools.
-    let capturedTools: unknown = undefined
-    // SAFETY: test fixture; partial ctx with the `tools` + `client.session.message` surface to verify callLLM forwards INHERIT-resolved tools; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
+describe("callLLM through the workflow runtime", () => {
+  test("agent() output becomes the deliverable", async () => {
+    const ctx: PluginContext = {
       config: {},
-      tools: ["mcp__custom__tool1", "mcp__custom__tool2"],
-      client: {
-        session: {
-          message: async (args: { tools?: unknown }) => {
-            capturedTools = args.tools
-            return {
-              info: { tokens: { input: 0, output: 0 } },
-              content: [{ type: "text", text: "ok" }],
-              finalText: "ok",
-            }
-          },
-        },
-      },
-    } as PluginContext
+      generate: async () => ({ text: "answer-text" }),
+    }
 
     const fakeEntry = { runID: "wf_x", cfg: { maxTokens: 100 } }
-    await callLLM(ctx, fakeEntry, "p", { tools: "INHERIT" })
+    const result = await callLLM(ctx, fakeEntry, "p", {})
 
-    // `'INHERIT'` resolves against ctx.tools (Source 1 in
-    // mcp.ts:discoverParentTools — preferred path).
-    expect(capturedTools).toEqual(["mcp__custom__tool1", "mcp__custom__tool2"])
+    expect(result.finalText).toBe("answer-text")
+    expect(result.content[0]?.text).toBe("answer-text")
   })
 
-  test("opts.tools undefined → preserves literal 'INHERIT' (legacy default)", async () => {
-    const spy = makeToolsSpyCtx()
+  test("a missing generation port yields the deterministic fallback", async () => {
+    const ctx: PluginContext = { config: {} }
 
     const fakeEntry = { runID: "wf_y", cfg: { maxTokens: 100 } }
-    await callLLM(spy, fakeEntry, "p", {})
+    const result = await callLLM(ctx, fakeEntry, "p", {})
 
-    expect(spy.calls.length).toBe(1)
-    expect(spy.calls[0].tools).toBe("INHERIT")
-  })
-
-  test("opts.tools array → shallow-copied (callers may mutate freely)", async () => {
-    const spy = makeToolsSpyCtx()
-
-    const wanted = ["read_file", "glob"]
-    const fakeEntry = { runID: "wf_z", cfg: { maxTokens: 100 } }
-    await callLLM(spy, fakeEntry, "p", { tools: wanted })
-
-    expect(spy.calls.length).toBe(1)
-    expect(spy.calls[0].tools).toEqual(wanted)
-    expect(spy.calls[0].tools).not.toBe(wanted)
+    expect(result.content[0]?.text).toContain("no LLM client available")
   })
 })
 
@@ -437,16 +374,8 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     // SAFETY: test fixture; partial ctx for the guest mcp.list() sandbox test; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
     const ctx = {
       config: {},
-      tools: ["mcp__a", "mcp__b", "mcp__c"],
-      client: {
-        session: {
-          message: async () => ({
-            info: { tokens: { input: 0, output: 0 } },
-            content: [{ type: "text", text: "ok" }],
-            finalText: "ok",
-          }),
-        },
-      },
+      toolList: async () => ["mcp__a", "mcp__b", "mcp__c"],
+      generate: async () => ({ text: "ok" }),
     } as PluginContext
 
     const runtime = new WorkflowRuntime(ctx, {
@@ -466,31 +395,20 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     expect(outcome.result).toEqual(["mcp__a", "mcp__b", "mcp__c"])
   })
 
-  test("guest script calls mcp.call(name, args) → reaches parent SDK", async () => {
-    // Wire ctx.client.tool.call — the runtime's dispatchMcpCall should hit
-    // it and return the result through the guest.
+  test("guest script calls mcp.call(name, args) → reaches the host port", async () => {
+    // Wire ctx.toolCall — the runtime's dispatchMcpCall should hit it and
+    // return the result through the guest.
     let toolCalls: Array<{ name: string; args: unknown }> = []
-    // SAFETY: test fixture; partial ctx with the full `client.session` + `client.tool` surfaces to exercise the guest mcp.call() SDK dispatch path; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
+    // SAFETY: test fixture; the `toolCall` port stands in for the wave 2e host
+    // bridge, so the dispatch path stays covered end-to-end.
+    const ctx: PluginContext = {
       config: {},
-      tools: ["mcp__echo"],
-      client: {
-        session: {
-          message: async () => ({
-            info: { tokens: { input: 0, output: 0 } },
-            content: [{ type: "text", text: "ok" }],
-            finalText: "ok",
-          }),
-        },
-        tool: {
-          list: async () => ["mcp__echo"],
-          call: async (name: string, args: JsonValue) => {
-            toolCalls.push({ name, args })
-            return { echoed: args, viaSDK: true }
-          },
-        },
+      toolList: async () => ["mcp__echo"],
+      toolCall: async (name, args) => {
+        toolCalls.push({ name, args })
+        return { echoed: args, viaSDK: true }
       },
-    } as PluginContext
+    }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),
@@ -512,25 +430,17 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     expect(outcome.result).toEqual({ echoed: { msg: "hi" }, viaSDK: true })
   })
 
-  test("guest MCP call with no parent SDK surface → run fails (script catches)", async () => {
-    // When ctx.client.tool.call is undefined, the dispatch throws. The
+  test("guest MCP call with no host surface → fail closed (script catches)", async () => {
+    // With no `toolCall` port the dispatch throws the typed error. The
     // never-throw contract on agent() doesn't apply to primitives — mcp.call
     // throws synchronously, so the script must try/catch it.
-    // SAFETY: test fixture; partial ctx WITHOUT client.tool.call to exercise the no-SDK-surface failure path in the guest sandbox; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
-    const ctx = {
+    // SAFETY: test fixture; the v2 port has no `toolCall` — exactly what the
+    // production adapter produces — so this is the fail-closed path.
+    const ctx: PluginContext = {
       config: {},
-      tools: ["mcp__nope"],
-      client: {
-        session: {
-          message: async () => ({
-            info: { tokens: { input: 0, output: 0 } },
-            content: [{ type: "text", text: "ok" }],
-            finalText: "ok",
-          }),
-        },
-        // NO tool.call
-      },
-    } as PluginContext
+      toolList: async () => ["mcp__nope"],
+      // NO toolCall: the v2 plugin context exposes no host tool-call surface.
+    }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),
@@ -561,23 +471,11 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     // without exposing config. For this test we use the runtime's bridge
     // directly: spawn a workflow that calls mcp.call 3 times, then pre-fill
     // the bridge budget to its limit via reflection.
-    // SAFETY: test fixture; partial ctx for the budget happy-path sandbox test; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
     const ctx: PluginContext = {
       config: {},
-      tools: ["mcp__echo"],
-      client: {
-        session: {
-          message: async () => ({
-            info: { tokens: { input: 0, output: 0 } },
-            content: [{ type: "text", text: "ok" }],
-            finalText: "ok",
-          }),
-        },
-        tool: {
-          call: async (_name: string, args: JsonValue) => ({ ok: args }),
-        },
-      },
-    } as PluginContext
+      toolList: async () => ["mcp__echo"],
+      toolCall: async (_name, args) => ({ ok: args }),
+    }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),

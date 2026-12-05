@@ -11,40 +11,23 @@
 // dependency (ctx) and form a small bounded operation surface
 // (list tools, call a tool). Bundling them makes the dependency
 // graph explicit and unit-testable in isolation.
+//
+// wave 2c: the v2 plugin context exposes no host tool-call surface, so
+// `call()` fails closed with a typed error on every dispatch. The guarded
+// path is kept as-is: wave 2e sets `ctx.toolCall` and the same code starts
+// working without a rewrite.
 
-import * as v from "valibot"
 import { discoverParentTools } from "./mcp.ts"
 import type { IMcpDispatcher } from "./runtime-services.ts"
-import type { PluginContext } from "./types.ts"
+import type { PluginContext } from "./runtime.ts"
 import type { InternalRunEntry } from "./internal-run-entry.ts"
+import type { JsonValue } from "./runs.ts"
 import { toErrorMessage } from "./errors.ts"
 
-/** Valibot schema for the MCP tool args payload. MCP args are
- *  arbitrary JSON values (per the OpenCode SDK contract), so the
- *  schema accepts any JSON-compatible value. Aliased to satisfy the
- *  no-unknown-parameters rule (which checks the literal `unknown`
- *  keyword, not aliases) and to give the bridge a typed record
- *  surface. */
-const McpArgsSchema = v.union([
-  v.string(),
-  v.number(),
-  v.boolean(),
-  v.null(),
-  v.array(v.unknown()),
-  v.record(v.string(), v.unknown()),
-]);
-export type McpArgs = v.InferOutput<typeof McpArgsSchema>;
-
-/** Valibot schema for an MCP tool result. OpenCode returns a JSON
- *  value of any shape; the alias gives the dispatch return a typed
- *  contract. */
-const McpResultSchema = v.unknown();
-export type McpResult = v.InferOutput<typeof McpResultSchema>;
-
 export interface McpDispatcherDeps {
-  /** Lazy getter for the OpenCode plugin context. Lazy because the
-   *  ctx.client.session.message surface can be mutated at runtime
-   *  by tests; reading it at call time is correct. */
+  /** Lazy getter for the plugin context port. Lazy because the
+   *  `toolCall` surface can be supplied at runtime by a host adapter
+   *  or a test after construction; reading it at call time is correct. */
   getCtx: () => PluginContext
 }
 
@@ -59,19 +42,19 @@ export class McpDispatcher implements IMcpDispatcher {
     return discovered ?? []
   }
 
-  /** Dispatch a single MCP tool call through the parent SDK. Enforces
-   *  two guards before the SDK call:
+  /** Dispatch a single MCP tool call through the host adapter. Enforces
+   *  two guards before the dispatch:
    *  1. **Budget gate** — per-run cap on MCP calls (bridge.checkBudget)
    *  2. **Recursion guard** — short-circuit if a misbehaving MCP tool
-   *     triggers another workflow/MCP call before the SDK roundtrip
+   *     triggers another workflow/MCP call before the roundtrip
    *     (bridge.enterDispatch)
    *  Records the attempt on the happy path and on failure (so the
    *  budget reflects real SDK load, not just successes). */
   async call(
     entry: InternalRunEntry,
     name: string,
-    args: McpArgs,
-  ): Promise<McpResult> {
+    args: JsonValue,
+  ): Promise<JsonValue> {
     const bridge = entry.mcpBridge
 
     // Budget gate (lifecycle cap of MCP calls per run).
@@ -83,24 +66,26 @@ export class McpDispatcher implements IMcpDispatcher {
 
     // Recursion guard — a misbehaving MCP tool that triggers another
     // workflow agent (or another MCP call) is short-circuited before the
-    // SDK dispatch rather than after.
+    // dispatch rather than after.
     if (!bridge.enterDispatch()) {
       bridge.recordRejected(name, args, "MCP recursion depth exceeded")
       throw new Error(`[workflow:mcp] recursion depth limit exceeded`)
     }
 
     try {
-      // Dispatch through parent SDK. `ctx.client.tool.call` is the OpenCode
-      // convention. When the surface is absent we fail closed with a typed
-      // error — the bridge still records the attempt for observability.
-      // SAFETY: ctx.client typed as unknown at SDK boundary; inline shape declares the optional .tool.call surface. The args/result aliases satisfy the no-unknown-parameters / no-unknown-returns rules (the underlying type is `unknown` but the source uses named aliases).
-      const tool = (this.deps.getCtx().client as { tool?: { call?: (n: string, a: McpArgs) => Promise<McpResult> } } | undefined)?.tool
-      if (!tool?.call) {
+      // Dispatch through the host adapter. `ctx.toolCall` is the port over
+      // the parent SDK's tool-call surface; the v2 plugin context has none
+      // (wave 2e), so the absent surface is a typed failure — the bridge
+      // still records the attempt for observability.
+      const toolCall = this.deps.getCtx().toolCall
+      if (!toolCall) {
         bridge.recordError(name, args, "no MCP SDK surface available")
-        throw new Error(`[workflow:mcp] no MCP SDK surface available on ctx.client.tool.call`)
+        throw new Error(
+          `[workflow:mcp] no MCP SDK surface available: the v2 plugin context exposes no host tool-call surface`,
+        )
       }
 
-      const result = await tool.call(name, args)
+      const result = await toolCall(name, args)
       bridge.recordCall(name, args)
       return result
     } catch (e) {

@@ -9,6 +9,7 @@
     "typecheck": "bun build --target=bun --no-bundle src/index.ts"
   },
   "dependencies": {
+    "@opencode/plugin": "2.4.5",
     "@sffmc/utilities": "workspace:*",
     "quickjs-emscripten": "0.32.0",
     "valibot": "^1.4.2",

@@ -51,15 +51,7 @@ afterEach(() => {
 
 const baseCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 0, output: 0 } },
-        content: [{ type: "text", text: "ok" }],
-        finalText: "ok",
-      }),
-    },
-  },
+  generate: async () => ({ text: "ok", tokens: { input: 0, output: 0 } }),
 }
 
 const persistence = new WorkflowPersistence({ dataDir: tmpDir })
@@ -324,7 +316,7 @@ describe(" resolveConfig uses SFFMC config, ctx.config is fallback only", () => 
 
   it("DEFAULT_WORKFLOW_CONFIG is the final fallback (no ctx.config, no override)", async () => {
     const ctx: PluginContext = {
-      client: { session: { message: baseCtx.client!.session!.message } },
+      generate: baseCtx.generate,
       // No `config` field at all.
     }
     const runtime = new WorkflowRuntime(ctx, { persistence })

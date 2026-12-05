@@ -25,15 +25,7 @@ import {
 
 const mockCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 0, output: 0 } },
-        content: [{ type: "text", text: "ok" }],
-        finalText: "ok",
-      }),
-    },
-  },
+  generate: async () => ({ text: "ok", tokens: { input: 0, output: 0 } }),
 }
 
 const p = new WorkflowPersistence({ dataDir: tmpDir })

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { mkdtempSync, rmSync } from "node:fs"
 import path from "node:path"
 
-import { makeNoClientCtx, makeToolsSpyCtx } from "./test-utils.ts"
+import { makeGenerateSpyCtx, makeNoClientCtx } from "./test-utils.ts"
 
 /** Test-only domain aliases — resolve to `unknown` at the type level
  *  but provide a domain-named anchor that satisfies the
@@ -39,15 +39,7 @@ import type { AgentOptions } from "../src/types.ts"
 
 const mockCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 100, output: 50 } },
-        content: [{ type: "text", text: "mock LLM response" }],
-        finalText: "mock LLM response",
-      }),
-    },
-  },
+  generate: async () => ({ text: "mock LLM response", tokens: { input: 100, output: 50 } }),
 }
 
 const p = new WorkflowPersistence({ dataDir: tmpDir })
@@ -104,18 +96,10 @@ describe("spawnAgent abort check inside semaphore", () => {
     // either active in the semaphore or queued behind the max=16 active slots.
     const slowCtx: PluginContext = {
       config: {},
-      client: {
-        session: {
-          message: async () => {
-            llmCallCount++
-            await new Promise((r) => setTimeout(r, 100))
-            return {
-              info: { tokens: { input: 10, output: 5 } },
-              content: [{ type: "text", text: "ok" }],
-              finalText: "ok",
-            }
-          },
-        },
+      generate: async () => {
+        llmCallCount++
+        await new Promise((r) => setTimeout(r, 100))
+        return { text: "ok", tokens: { input: 10, output: 5 } }
       },
     }
     const runtime = new WorkflowRuntime(slowCtx, { persistence: p })
@@ -368,15 +352,15 @@ describe("spawnChildWorkflow structural error propagation", () => {
 })
 
 // ── #8: callLLM() fallback when no LLM client ──────────────────────────
-// runtime.ts:790-804 — when ctx.client?.session?.message is undefined,
-// callLLM returns the fallback text "workflow: no LLM client available"
+// llm-call.ts — when the ctx.generate port is absent, callLLM returns the
+// fallback text "workflow: no LLM client available"
 // instead of throwing. The deliverable extraction in executeAgentCall then
 // sees no .structured / .finalText and the agent call returns null. We
 // invoke callLLM directly via reflection so the test is independent of
 // executeAgentCall's deliverable logic.
 
 describe("callLLM fallback when no LLM client", () => {
-  test("callLLM returns fallback text when ctx.client.session.message is unavailable (#8)", async () => {
+  test("callLLM returns fallback text when the generate port is unavailable (#8)", async () => {
     const ctxNoClient = makeNoClientCtx()
     // callLLM lives in ../src/llm-call.ts as a module-level function
     // since the v0.16.0 refactor (Wave 2). The runtime injects it into
@@ -397,8 +381,8 @@ describe("callLLM fallback when no LLM client", () => {
 
 // ── #9: executeAgentCall() structured extract on schema ────────────────
 // runtime.ts:612-614 — when opts.schema is set, deliverable is
-// result.structured (not result.finalText). We mock session.message to
-// return both .structured and .finalText and assert the structured value
+// result.structured (not result.finalText). We stub the injected callLLM dep
+// to return both .structured and .finalText and assert the structured value
 // wins. Invoked via reflection because executeAgentCall is private.
 
 describe("executeAgentCall schema-based structured extract", () => {
@@ -471,38 +455,45 @@ describe("executeAgentCall schema-based structured extract", () => {
   })
 })
 
-// ── #13a/b: callLLM() tools field forwarding ───────────────────────────
-// runtime.ts:794 — `tools: opts.tools ? [...opts.tools] as string[] : "INHERIT"`.
-// Two cases: undefined → literal string "INHERIT"; defined array → shallow
-// copy as string[]. Tested via reflection on callLLM + a spy ctx.
+// ── #13a/b: callLLM() prompt composition + tool surface ────────────────
+// v2 `experimental.generate.text` takes one prompt and no tool list, so
+// `opts.tools` cannot be forwarded any more (wave 2e restores it through the
+// MCP bridge). These pin the composition contract instead: the system
+// instruction and the task travel in one prompt, and `tools` is accepted
+// without breaking the call.
 
-describe("callLLM tools forwarding", () => {
-  test("callLLM inherits tools when opts.tools is undefined (#13a)", async () => {
-    // callLLM is exported from ../src/llm-call.ts; the runtime injects it
-    // into AgentPrimitive. Tests call it directly. The spy from
-    // test-utils captures each `session.message` call so we can assert
-    // the forwarded `tools` field.
-    const spy = makeToolsSpyCtx()
+describe("callLLM prompt composition", () => {
+  test("composes system instruction and task into one prompt (#13a)", async () => {
+    const spy = makeGenerateSpyCtx()
 
     const fakeEntry = { runID: "wf_x", cfg: { maxTokens: 100 } }
-    await callLLM(spy, fakeEntry, "p", {})
+    await callLLM(spy, fakeEntry, "do the thing", {})
 
     expect(spy.calls.length).toBe(1)
-    // Sentinel preserved exactly — downstream uses === "INHERIT" check.
-    expect(spy.calls[0].tools).toBe("INHERIT")
+    expect(spy.calls[0].prompt).toContain("You are a workflow step")
+    expect(spy.calls[0].prompt).toContain("do the thing")
+    // No model → the host default; no provider is invented.
+    expect(spy.calls[0].model).toBeUndefined()
   })
 
-  test("callLLM passes tools array to session.message (#13b)", async () => {
-    const spy = makeToolsSpyCtx()
+  test("opts.tools is inert but does not break the call (#13b)", async () => {
+    const spy = makeGenerateSpyCtx()
 
     const fakeEntry = { runID: "wf_x", cfg: { maxTokens: 100 } }
     const wanted = ["read_file", "glob"]
-    await callLLM(spy, fakeEntry, "p", { tools: wanted })
+    const result = await callLLM(spy, fakeEntry, "p", { tools: wanted })
 
     expect(spy.calls.length).toBe(1)
-    // Forwarded as a NEW array (spread) — runtime never mutates caller's array.
-    expect(spy.calls[0].tools).toEqual(wanted)
-    expect(spy.calls[0].tools).not.toBe(wanted) // identity check: spread copies
+    expect(result.finalText).toBe("spy")
+  })
+
+  test("`provider/id` model string is split into the v2 model reference (#13c)", async () => {
+    const spy = makeGenerateSpyCtx()
+
+    const fakeEntry = { runID: "wf_x", cfg: { maxTokens: 100 } }
+    await callLLM(spy, fakeEntry, "p", { model: "anthropic/claude-sonnet-4" })
+
+    expect(spy.calls[0].model).toEqual({ providerID: "anthropic", id: "claude-sonnet-4" })
   })
 })
 

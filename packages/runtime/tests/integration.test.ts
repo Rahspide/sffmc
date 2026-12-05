@@ -23,14 +23,7 @@ process.env.XDG_DATA_HOME = tmpDir
 
 const mockCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 100, output: 50 } },
-        content: [{ type: "text", text: "mock LLM response" }],
-      }),
-    },
-  },
+  generate: async () => ({ text: "mock LLM response", tokens: { input: 100, output: 50 } }),
 }
 
 afterAll(() => {
@@ -87,20 +80,13 @@ describe("workflow integration: sandbox + runtime", () => {
   test("agent() fails gracefully inside sandbox", async () => {
     const ctx: PluginContext = {
       config: {},
-      client: {
-        session: {
-          message: async (params) => {
-            const userMsg = params.messages.find((m) => m.role === "user")?.content ?? ""
-            if (userMsg === "__THROW__") {
-              throw new Error("Simulated LLM failure")
-            }
-            return {
-              info: { tokens: { input: 10, output: 5 } },
-              content: [{ type: "text", text: userMsg }],
-              finalText: userMsg,
-            }
-          },
-        },
+      generate: async (args) => {
+        // The task is the tail of the composed prompt; the failing task is
+        // recognised by its sentinel text.
+        if (args.prompt.includes("__THROW__")) {
+          throw new Error("Simulated LLM failure")
+        }
+        return { text: args.prompt, tokens: { input: 10, output: 5 } }
       },
     }
     const runtime = new WorkflowRuntime(ctx)
@@ -152,17 +138,9 @@ describe("workflow integration: sandbox + runtime", () => {
 function makeSlowMockCtx(delayMs = 50): PluginContext {
   return {
     config: {},
-    client: {
-      session: {
-        message: async () => {
-          await new Promise(r => setTimeout(r, delayMs))
-          return {
-            info: { tokens: { input: 10, output: 5 } },
-            content: [{ type: "text", text: "slow" }],
-            finalText: "slow",
-          }
-        },
-      },
+    generate: async () => {
+      await new Promise(r => setTimeout(r, delayMs))
+      return { text: "slow", tokens: { input: 10, output: 5 } }
     },
   }
 }
@@ -171,17 +149,9 @@ function makeCountingMockCtx() {
   const counts = { count: 0 }
   const ctx: PluginContext = {
     config: {},
-    client: {
-      session: {
-        message: async () => {
-          counts.count++
-          return {
-            info: { tokens: { input: 10, output: 5 } },
-            content: [{ type: "text", text: `step-${counts.count}` }],
-            finalText: `step-${counts.count}`,
-          }
-        },
-      },
+    generate: async () => {
+      counts.count++
+      return { text: `step-${counts.count}`, tokens: { input: 10, output: 5 } }
     },
   }
   return { ctx, counts }
@@ -379,7 +349,7 @@ describe("private helpers: resolveConfig", () => {
 
   test("start() uses DEFAULT values when no ctx.config at all", async () => {
     const runtime = new WorkflowRuntime({
-      client: { session: { message: mockCtx.client.session.message } },
+      generate: mockCtx.generate,
     })
     const { runID } = await runtime.start({
       script: `export const meta = { name: "cfg-no-config", description: "test", phases: [] }
@@ -399,7 +369,7 @@ describe("private helpers: resolveConfig", () => {
     // `loadWorkflowConfig()` or the test override.
     const runtime = new WorkflowRuntime({
       config: { maxSteps: 77, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 },
-      client: { session: { message: mockCtx.client.session.message } },
+      generate: mockCtx.generate,
     })
     runtime.setConfig({ maxSteps: 77, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 })
     const { runID } = await runtime.start({
@@ -452,7 +422,7 @@ describe("private helpers: resolveConfig", () => {
     // Start with runtime1 (maxSteps=30)
     const runtime1 = new WorkflowRuntime({
       config: { maxSteps: 30, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 },
-      client: { session: { message: mockCtx.client.session.message } },
+      generate: mockCtx.generate,
     })
     runtime1.setConfig({ maxSteps: 30, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 })
     const { runID } = await runtime1.start({
@@ -468,7 +438,7 @@ describe("private helpers: resolveConfig", () => {
     // Runtime2 with maxSteps=80 resumes same runID
     const runtime2 = new WorkflowRuntime({
       config: { maxSteps: 80, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 },
-      client: { session: { message: mockCtx.client.session.message } },
+      generate: mockCtx.generate,
     })
     runtime2.setConfig({ maxSteps: 80, maxTokens: 2_000_000, maxWallClockMs: 3_600_000, perStepTimeoutMs: 120_000 })
     const resumeResult = await runtime2.resume({ runID })
