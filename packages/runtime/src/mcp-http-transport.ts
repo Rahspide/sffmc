@@ -186,14 +186,21 @@ async function readSseResponse(
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
-  const deadline = Date.now() + timeoutMs
+
+  // The POST timer is gone by now (the headers arrived), so the stream needs
+  // its own deadline: a server that opens the event stream and then says
+  // nothing must not hold a workflow open forever.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new McpTimeoutError(`${method} on MCP server (event stream)`, timeoutMs)),
+      timeoutMs,
+    )
+  })
 
   try {
     for (;;) {
-      if (Date.now() > deadline) {
-        throw new McpTimeoutError(`${method} on MCP server (event stream)`, timeoutMs)
-      }
-      const chunk = await reader.read()
+      const chunk = await Promise.race([reader.read(), deadline])
       if (chunk.done) {
         throw new McpProtocolError(
           `${method}: event stream ended without a response for id ${id}`,
@@ -217,7 +224,9 @@ async function readSseResponse(
       }
     }
   } finally {
-    // Closing our side is what stops the server from streaming further.
+    if (timer !== undefined) clearTimeout(timer)
+    // Closing our side is what stops the server from streaming further, and
+    // what settles a read() still pending when the deadline won the race.
     await reader.cancel().catch(() => undefined)
   }
 }

@@ -398,6 +398,36 @@ describe("http transport (real Bun.serve endpoint)", () => {
     ).rejects.toBeInstanceOf(McpTransportError)
   })
 
+  test("an event stream that never emits times out instead of blocking", async () => {
+    // The POST succeeds (headers arrive) and then the server streams nothing.
+    // Without a stream deadline this would hang a workflow forever.
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        const stream = new ReadableStream<Uint8Array>({
+          start() {
+            // deliberately never enqueue and never close
+          },
+        })
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      },
+    })
+    const transport = createHttpTransport({
+      url: `http://127.0.0.1:${server.port}/mcp`,
+      protocolVersion: "2025-11-25",
+    })
+    openTransports.push(transport)
+    try {
+      const started = Date.now()
+      await expect(
+        transport.request({ method: "tools/list", params: {}, timeoutMs: 200 }),
+      ).rejects.toBeInstanceOf(McpTimeoutError)
+      expect(Date.now() - started).toBeLessThan(3000)
+    } finally {
+      server.stop(true)
+    }
+  })
+
   test("an empty body on a request is a protocol error", async () => {
     const server = Bun.serve({
       port: 0,
