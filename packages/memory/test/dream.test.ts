@@ -1238,7 +1238,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
         archivePath: pathA,
       });
-      const resultA = await toolA.execute();
+      const resultA = await runDreamTool(toolA);
       expect(resultA.archived).toBe(1);
 
       // Reset DB and seed a different entry.
@@ -1252,7 +1252,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
         archivePath: pathB,
       });
-      const resultB = await toolB.execute();
+      const resultB = await runDreamTool(toolB);
       expect(resultB.archived).toBe(1);
 
       // Each file has exactly its own 1 record — no cross-contamination.
@@ -1530,7 +1530,10 @@ describe("Dream", () => {
     it("custom snippetLength=30: nameClusterViaLLM receives 30-char previews", async () => {
       // Direct test of nameClusterViaLLM with snippetLength=30.
       // The mock captures the user message and we verify preview lengths.
-      const longContent = Array.from({ length: 50 }, (_, i) => `w${i}`).join(" "); // >> 30 chars
+      // Whitespace-free body: the v2 prompt join trims the outer message, so a
+      // preview that ends on a space would come back one char short. The
+      // 30-char assertion below stays exact.
+      const longContent = "0123456789abcdef".repeat(5); // 80 chars, no spaces
       const cluster: MemoryRow[] = [
         {
           id: 1,
