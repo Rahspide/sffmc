@@ -102,17 +102,22 @@ The default (minimal) install adds three lines:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///home/you/.sffmc/plugins/sffmc/packages/safety/src/index.ts",
-    "file:///home/you/.sffmc/plugins/sffmc/packages/memory/src/index.ts",
-    "file:///home/you/.sffmc/plugins/sffmc/packages/runtime/src/index.ts",
-    "file:///home/you/.sffmc/plugins/sffmc/packages/cognition/src/index.ts"
+  "plugins": [
+    "file:///home/you/.sffmc/plugins/sffmc/packages/safety/src",
+    "file:///home/you/.sffmc/plugins/sffmc/packages/memory/src",
+    "file:///home/you/.sffmc/plugins/sffmc/packages/runtime/src",
+    "file:///home/you/.sffmc/plugins/sffmc/packages/cognition/src/max-mode/src",
+    "file:///home/you/.sffmc/plugins/sffmc/packages/cognition/src/compose/src",
+    "file:///home/you/.sffmc/plugins/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
 With `--all`, all 5 package paths are added. Existing non-SFFMC plugins
 are left untouched.
+
+> The `sffmc` CLI still emits the v1 shape (`plugin` key, `src/index.ts`
+> file paths). Until it is updated, add the entries above by hand.
 
 ## Troubleshooting
 

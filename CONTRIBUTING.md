@@ -2,10 +2,10 @@
 
 SFFMC is a monorepo of standalone OpenCode plugins. Each plugin:
 - Lives in its own directory under `packages/`
-- Exports a default `{ id, server }` from `src/index.ts`
+- Default-exports a native v2 plugin — `Plugin.define({ id, setup })` — from `src/index.ts`
 - Has its own README, tests (`src/index.test.ts` or `tests/`), and changelog entry in root `CHANGELOG.md`
 - Uses Bun as the runtime (Bun 1.3+, JavaScriptCore engine)
-- Targets OpenCode 1.17.x plugin SDK (and tracks upstream changes)
+- Targets the OpenCode v2 plugin SDK (`@opencode/plugin` 2.4.x) and tracks upstream changes
 
 ## Architecture: composite
 
@@ -40,21 +40,19 @@ mkdir src
 // SPDX-License-Identifier: MIT
 // @sffmc/my-feature - see ../../LICENSE
 
-import type { PluginContext } from "@sffmc/utilities"  // or your own interface
+import { Plugin } from "@opencode/plugin"
 
-export default {
+export default Plugin.define({
   id: "@sffmc/my-feature",
-  server: async (ctx: PluginContext) => {
-    return {
-      config: async (_cfg: unknown) => { /* startup */ },
-      "tool.execute.before": async (toolCtx, args) => { /* gate */ },
-      // ... other hooks
-    }
+  async setup(ctx) {
+    /* startup work: load files, open DB */
+    await ctx.tool.hook("execute.before", (event) => { /* gate */ })
+    return () => { /* optional cleanup */ }
   },
-}
+})
 ```
 
-Then add tests, README, and register in `~/.config/opencode/opencode.json` (or sandbox config) `plugin[]`.
+Local plugin paths in `plugins[]` name **directories**, not files: point at the folder that holds `index.ts` (or a `package.json` with `name` + `exports`). Then add tests and a README.
 
 ## Local testing
 
@@ -108,11 +106,13 @@ Then add the 3 composite plugin paths to `~/.config/opencode/opencode.json`:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///home/you/dev/sffmc/packages/safety/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/memory/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/runtime/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/cognition/src/index.ts"
+  "plugins": [
+    "file:///home/you/dev/sffmc/packages/safety/src",
+    "file:///home/you/dev/sffmc/packages/memory/src",
+    "file:///home/you/dev/sffmc/packages/runtime/src",
+    "file:///home/you/dev/sffmc/packages/cognition/src/max-mode/src",
+    "file:///home/you/dev/sffmc/packages/cognition/src/compose/src",
+    "file:///home/you/dev/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
@@ -145,20 +145,20 @@ OpenCode restart.
 
 ## Plugin SDK quick reference
 
-| Hook | Use for |
+| Need | v2 API |
 |---|---|
-| `config` | one-time startup work (load files, init DB) |
-| `event` | react to OpenCode events (session.created, etc.) |
-| `tool.execute.before` | gate or modify a tool call BEFORE it runs |
-| `tool.execute.after` | inspect or modify a tool's output AFTER it runs |
-| `experimental.chat.system.transform` | inject content into the LLM's system prompt |
-| `experimental.chat.messages.transform` | mutate the message array before the next LLM call |
-| `experimental.text.complete` | filter streaming text completions (EOS strip, etc.) |
-| `command.execute.before` | intercept slash commands (e.g. `/max`) |
-| `permission.ask` | replace OpenCode's permission prompt with your own |
-| `tool` | register a new LLM-callable tool (key = tool name) |
+| one-time startup work (load files, init DB) | code at the top of `setup(ctx)`; return a cleanup function |
+| react to OpenCode events (session.created, etc.) | `ctx.event.subscribe()` with an `AbortController` |
+| gate or modify a tool call before it runs | `ctx.tool.hook("execute.before", …)` |
+| inspect or modify a tool's output after it runs | `ctx.tool.hook("execute.after", …)` |
+| inject into the system prompt / mutate messages | `ctx.session.hook("context", …)` — edit `event.system` / `event.messages` |
+| intercept slash commands (e.g. `/max`) | `ctx.command.transform(…)` |
+| replace the permission prompt | `ctx.permission.hook("evaluate", …)` |
+| register a new LLM-callable tool | `ctx.tool.transform((editor) => editor.add({ name, … }))` |
+| per-plugin options | `ctx.options` |
+| durable plugin state | `ctx.storage` |
 
-**OpenCode 1.17.x gotcha**: the `tool` hook's **key** is the tool's name, NOT a `name` field inside the tool definition. Adding `name: "foo"` inside the object silently rejects the tool.
+**OpenCode v2 gotcha**: a tool's LLM-visible name is the `name` field passed to `editor.add({...})`; the transform editor rejects a definition without it.
 
 ## Release process
 

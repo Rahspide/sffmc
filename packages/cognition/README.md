@@ -17,14 +17,25 @@
 
 ## Install
 
+v2 loads directories, and one entry is one plugin with one id. Cognition ships
+three ids, so it takes three entries:
+
 ```jsonc
 // ~/.config/opencode/opencode.json
 {
   "plugins": [
-    "npm:@sffmc/cognition@^0.15.4"
+    "file:///path/to/SFFMC/packages/cognition/src/max-mode/src",
+    "file:///path/to/SFFMC/packages/cognition/src/compose/src",
+    "file:///path/to/SFFMC/packages/cognition/src/health/src"
   ]
 }
 ```
+
+Each target is the plugin root: the loader reads `index.ts` from it, and that
+file default-exports `Plugin.define`. `packages/cognition/src/index.ts` is an
+aggregator (named exports only) and is not a loadable entry. There is no
+package-level entry either — `@sffmc/cognition` has no single server part, so
+the npm package name cannot go in `plugins[]` as one item.
 
 ## Skills
 

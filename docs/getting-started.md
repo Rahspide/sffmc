@@ -35,16 +35,22 @@ Under the hood `install.sh` clones the repo to `~/.sffmc/plugins/sffmc` and runs
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/SFFMC/packages/safety/src/index.ts",
-    "file:///path/to/SFFMC/packages/memory/src/index.ts",
-    "file:///path/to/SFFMC/packages/runtime/src/index.ts",
-    "file:///path/to/SFFMC/packages/cognition/src/index.ts"
+  "plugins": [
+    "file:///path/to/SFFMC/packages/safety/src",
+    "file:///path/to/SFFMC/packages/memory/src",
+    "file:///path/to/SFFMC/packages/runtime/src",
+    "file:///path/to/SFFMC/packages/cognition/src/max-mode/src",
+    "file:///path/to/SFFMC/packages/cognition/src/compose/src",
+    "file:///path/to/SFFMC/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Restart OpenCode after editing. The composites load in the order listed; that order is intentional and verified - see [codemap.md#hook-categories](../codemap.md#hook-categories) for the hook category dispatch and `bun run audit:load-order` to re-run the conflict check. Sub-features within a composite are internal sub-modules, not separate entry points; for finer-grained behaviour edit the composite's config rather than installing it piecewise.
+v2 entries name **directories**, not files: the loader reads `index.ts` (or `server.ts`) from the directory root. Cognition is three plugins with three ids, so it takes three entries — `packages/cognition/src/index.ts` is an aggregator with no default export and is not loadable on its own.
+
+Restart OpenCode after editing. The plugins load in the order listed; each registers its own hooks, and the host fans registrations out per plugin, so order only decides startup and teardown sequence. Sub-features within a composite are internal sub-modules, not separate entry points; for finer-grained behaviour edit the composite's config rather than installing it piecewise.
+
+The `sffmc` CLI still writes the v1 `plugin` key and `src/index.ts` file paths; until it is updated, add the entries above by hand.
 
 To verify they loaded, open an OpenCode session and call any tool. If `@sffmc/runtime` is active, you'll see `workflow` in the tool list.
 
