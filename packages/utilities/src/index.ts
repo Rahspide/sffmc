@@ -10,7 +10,7 @@ export type SffmcPlugin = Plugin.Plugin
 export { __listBuiltinRedactionRules, __resetRedactionCache, ensureRedactionRules, isSensitiveFilename, isSensitiveSourcePath, redactSecrets } from "./redact-secrets.ts"
 export type { RedactionCategory, RedactionResult } from "./redact-secrets.ts"
 export { SESSION_CREATED } from "./event-names.ts"
-export { extractErrorType, isToolError, JSON_OBJECT_RE, LONG_OUTPUT_THRESHOLD, NoLLMClientError } from "./errors.ts"
+export { extractErrorType, isToolError, JSON_OBJECT_RE, LONG_OUTPUT_THRESHOLD } from "./errors.ts"
 export { on, off, emit, clearAll } from "./events.ts"
 export { hasMetadataError } from "./has-metadata-error.ts"
 export { createLogger } from "./logger.ts"

@@ -60,14 +60,3 @@ export function isToolError(output: ToolErrorInput | null | undefined): boolean 
  *  markdown fences around the verdict. Single source of truth so the two
  *  judge implementations can't drift to different regexes. */
 export const JSON_OBJECT_RE = /\{[\s\S]*\}/
-
-/** Thrown by code paths that require `ctx.client.session.message()` but find
- *  it unavailable (e.g., running in a non-OpenCode test harness). Single
- *  source of truth for the message so callers can `instanceof`-check and
- *  the test fixtures can grep for the canonical string. */
-export class NoLLMClientError extends Error {
-  constructor() {
-    super("ctx.client.session.message() not available")
-    this.name = "NoLLMClientError"
-  }
-}
