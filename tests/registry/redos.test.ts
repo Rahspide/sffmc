@@ -27,7 +27,7 @@ describe("registry/redos — built-in redact rules", () => {
   it("every built-in pattern has a stable id", () => {
     const ids = new Set<string>()
     for (const r of rules) {
-      expect(typeof r.id).toBe("string")
+      expect(r.id).toBeString()
       expect(r.id.length).toBeGreaterThan(0)
       expect(ids.has(r.id)).toBe(false) // no duplicates
       ids.add(r.id)
@@ -36,7 +36,7 @@ describe("registry/redos — built-in redact rules", () => {
 
   it("every built-in pattern has a description", () => {
     for (const r of rules) {
-      expect(typeof r.description).toBe("string")
+      expect(r.description).toBeString()
       expect(r.description.length).toBeGreaterThan(0)
     }
   })
