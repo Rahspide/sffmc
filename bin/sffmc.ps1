@@ -31,9 +31,10 @@ Usage: sffmc <command> [options]
 
 Commands:
   init [--minimal|--all|--only <pkg,...>|--yes]
-                              Add SFFMC plugin paths to opencode.json.
-                              --minimal (default): 2 composites + 2 standalones
-                              --all:            all 5 packages (utilities is a library, not a plugin entry)
+                              Add SFFMC plugin directories to opencode.json
+                              (OpenCode v2: the "plugins" key).
+                              --minimal (default): safety, memory, runtime, cognition
+                              --all:            every installable plugin package
                               --only p1,p2,...: specific packages
                               --yes:            skip confirmation prompt
   update                      git pull + re-init
@@ -42,18 +43,27 @@ Commands:
   path                        Print install directory
   help                        Show this help
 
+Notes:
+  OpenCode v2 loads plugin DIRECTORIES: each entry names a directory whose
+  index.ts default-exports a plugin. Cognition ships three ids, so it takes
+  three entries. "utilities" is a shared library, not a plugin entry.
+
 Examples:
   sffmc init                  # Default: safety, memory, runtime, cognition
-  sffmc init --all            # All 5 packages
+  sffmc init --all            # Every installable plugin package
   sffmc init --only runtime,cognition  # Specific packages
   sffmc update                # Pull latest + re-sync config
   sffmc doctor                # Full diagnostic
   sffmc uninstall             # Remove all entries
+
+Environment:
+  OPENCODE_CONFIG             Use this opencode.json instead of auto-detection
 "@
 }
 
 # --- detect opencode config path --------------------------------------
 function Get-ConfigPath {
+    if ($env:OPENCODE_CONFIG) { return $env:OPENCODE_CONFIG }
     $xdg = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME ".config" }
     $config = Join-Path $xdg "opencode\opencode.json"
     if (-not (Test-Path $config)) {
@@ -62,32 +72,55 @@ function Get-ConfigPath {
     return $config
 }
 
-# --- list of all plugin directories -----------------------------------
-$PLUGIN_DIRS = @(
-    "packages\runtime\src\index.ts",
-    "packages\cognition\src\index.ts",
-    "packages\safety\src\index.ts",
-    "packages\memory\src\index.ts"
-)
+# --- plugin directories per package -----------------------------------
+# OpenCode v2 loads DIRECTORIES, not files: the loader resolves `index.ts`
+# (or `server.ts`) inside the directory and silently drops a path that is a
+# file. Cognition ships three independent plugin ids, so it maps to three
+# directories.
+$SFFMC_DIR_FWD = ($SFFMC_DIR -replace '\\','/').TrimEnd('/')
 
-$PKG_MAP = @{
-    "runtime"      = 0;  "cognition"    = 1;
-    "safety"       = 2;  "memory"       = 3
+$PKG_DIRS = @{
+    "safety"    = @("packages/safety/src")
+    "memory"    = @("packages/memory/src")
+    "runtime"   = @("packages/runtime/src")
+    "cognition" = @(
+        "packages/cognition/src/max-mode/src",
+        "packages/cognition/src/compose/src",
+        "packages/cognition/src/health/src"
+    )
 }
+
+$MINIMAL_PKGS = "safety,memory,runtime,cognition"
+$ALL_PKGS     = "safety,memory,runtime,cognition"
+
+# jq prelude: an entry is a string path or {"package": ..., "options": ...};
+# `target` returns it without the file:// scheme.
+$JQ_TARGET_FILTER = 'def target: if type=="string" then (ltrimstr("file://") | rtrimstr("/")) elif type=="object" then (.package // "") else "" end;'
+# v1 entries pointed at files inside this repo; v2 drops them silently.
+$JQ_V1_FILTER = 'def sffmc_v1_file: (type=="string") and ((target | startswith($dir + "/packages/")) and (target | endswith("/index.ts")));'
 
 function Resolve-Plugins {
     param([string]$Names)  # comma-separated
     $result = @()
     foreach ($name in ($Names -split ',' | ForEach-Object { $_.Trim() })) {
         if (-not $name) { continue }
-        if ($PKG_MAP.ContainsKey($name)) {
-            $idx = $PKG_MAP[$name]
-            $result += "file:///$($SFFMC_DIR -replace '\\','/')/$($PLUGIN_DIRS[$idx] -replace '\\','/')"
+        if ($PKG_DIRS.ContainsKey($name)) {
+            foreach ($dir in $PKG_DIRS[$name]) { $result += "$SFFMC_DIR_FWD/$dir" }
+        } elseif ($name -eq "utilities") {
+            Write-Warn "utilities is a shared library, not a plugin entry - nothing to add"
         } else {
             Write-Warn "Unknown package: $name (skipping)"
         }
     }
     return $result
+}
+
+# Write UTF-8 without BOM: jq output through Out-File adds a BOM on
+# Windows PowerShell 5.1, which some JSON readers reject.
+function Write-JsonFile {
+    param([string]$Path, [string]$Json)
+    $text = ($Json.TrimEnd("`r","`n")) + "`n"
+    [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding $false))
 }
 
 # --- init subcommand --------------------------------------------------
@@ -132,15 +165,15 @@ function Invoke-Init {
     $wanted = @()
     switch ($mode) {
         "minimal" {
-            $wanted = Resolve-Plugins "safety,memory,runtime,cognition"
-            Write-Info "Minimal install: adding 2 composites + 2 standalones (safety, memory, runtime, cognition)"
+            $wanted = @(Resolve-Plugins $MINIMAL_PKGS)
+            Write-Info "Minimal install: safety, memory, runtime + 3 cognition plugins"
         }
         "all" {
-            $wanted = Resolve-Plugins "safety,memory,runtime,cognition"
-            Write-Info "Full install: adding all 5 packages (utilities is a library, installed separately via npm if needed)"
+            $wanted = @(Resolve-Plugins $ALL_PKGS)
+            Write-Info "Full install: every installable plugin package (utilities is a library)"
         }
         "only" {
-            $wanted = Resolve-Plugins $only
+            $wanted = @(Resolve-Plugins $only)
             Write-Info "Selective install: adding requested packages"
         }
     }
@@ -162,50 +195,63 @@ function Invoke-Init {
         }
     }
 
+    # v2 migrated the v1 key to "plugins"; a leftover v1 list is inert but
+    # confusing, so point it out rather than editing it behind the user's back.
+    $legacyCount = (& jq -r 'if (.plugin | type) == "array" then (.plugin | length) else 0 end' $config)
+    if ([int]$legacyCount -gt 0) {
+        Write-Warn "This config still has a v1 `"plugin`" list ($legacyCount entries). OpenCode v2 reads `"plugins`"; the v1 key is left untouched."
+    }
+
+    # Plan the edit before touching anything: drop stale v1 file entries and
+    # append the directories that are not listed yet. Nothing is written when
+    # the plan changes nothing, so a second run is a true no-op.
+    $addJson = @($wanted) | ConvertTo-Json -Compress
+    if ($wanted.Count -eq 1) { $addJson = "[$addJson]" }
+    $planFilter = $JQ_TARGET_FILTER + $JQ_V1_FILTER + @'
+
+    . as $cfg
+    | [ ($cfg.plugins // [])[] | select(sffmc_v1_file | not) ] as $kept
+    | [ $add[] | select(. as $a | ([ $kept[] | target ] | index($a)) == null) ] as $missing
+    | { doc: ($cfg + { plugins: ($kept + $missing) }),
+        added: ($missing | length),
+        removed: ((($cfg.plugins // []) | length) - ($kept | length)) }
+'@
+    $plan = (& jq -c --arg dir $SFFMC_DIR_FWD --argjson add $addJson $planFilter $config)
+    if ($LASTEXITCODE -ne 0 -or -not $plan) {
+        Write-Err "Could not parse $config as JSON. Nothing written."
+        exit 2
+    }
+    $added   = [int](($plan | & jq -r '.added') -join "")
+    $removed = [int](($plan | & jq -r '.removed') -join "")
+
+    if ($added -eq 0 -and $removed -eq 0) {
+        Write-Ok "All requested plugins already in config. Nothing to do."
+        exit 0
+    }
+
+    if ($removed -gt 0) {
+        Write-Info "Replacing $removed v1 file path(s) with v2 plugin directories"
+    }
+
     # Backup
     $backup = "$config.bak-sffmc-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     Copy-Item $config $backup
     Write-Ok "Backed up config to $(Split-Path $backup -Leaf)"
 
-    # Read current JSON
-    $content = Get-Content $config -Raw | ConvertFrom-Json
-
-    # Ensure plugin array exists
-    if (-not $content.PSObject.Properties["plugin"]) {
-        Write-Info 'Adding "plugin" array to config...'
-        $content | Add-Member -MemberType NoteProperty -Name "plugin" -Value @()
-    }
-
-    $current = $content.plugin
-    $added = 0
-    $skipped = 0
-    $toAdd = @()
-
-    foreach ($p in $wanted) {
-        if ($current -contains $p) {
-            Write-Info "Already present: $p (skipping)"
-            $skipped++
-        } else {
-            $toAdd += $p
-        }
-    }
-
-    if ($toAdd.Count -eq 0) {
-        Write-Ok "All requested plugins already in config. Nothing to do."
-        exit 0
-    }
-
-    $newPlugin = $current + $toAdd
-    $added = $toAdd.Count
-
-    # Use jq to write back (preserve JSON formatting)
-    $newPluginJson = $newPlugin | ConvertTo-Json -Compress
+    # Write back atomically, then prove the result parses
+    $doc = ($plan | & jq -c '.doc')
     $tmpFile = "$config.tmp"
-    & jq --argjson plugins "$newPluginJson" '.plugin = $plugins' "$config" > $tmpFile
+    Write-JsonFile -Path $tmpFile -Json $doc
+    & jq -e . $tmpFile > $null
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -Force $tmpFile
+        Write-Err "Generated config is not valid JSON - nothing written. Restore from $(Split-Path $backup -Leaf)."
+        exit 2
+    }
     Move-Item -Force $tmpFile $config
 
-    Write-Ok "Added $added new plugin(s) to $config"
-    if ($skipped -gt 0) { Write-Info "Skipped $skipped already-present plugin(s)" }
+    Write-Ok "Added $added plugin directory entry/entries to $config"
+    if ($removed -gt 0) { Write-Info "Removed $removed stale v1 file path(s)" }
     Write-Host ""
     Write-Info "Restart OpenCode for changes to take effect."
     Write-Info "Verify with: sffmc doctor"
@@ -241,14 +287,12 @@ function Invoke-Uninstall {
         exit 2
     }
 
-    $prefix = "file:///$($SFFMC_DIR -replace '\\','/')/"
-    $count = 0
-    $content = Get-Content $config -Raw | ConvertFrom-Json
-    if ($content.PSObject.Properties["plugin"]) {
-        foreach ($p in $content.plugin) {
-            if ($p.StartsWith($prefix)) { $count++ }
-        }
-    }
+    $prefix = $SFFMC_DIR_FWD
+    $countFilter = $JQ_TARGET_FILTER + @'
+
+    [ (.plugins // [])[] | select(target | startswith($dir + "/packages/")) ] | length
+'@
+    $count = [int]((& jq -r --arg dir $prefix $countFilter $config) -join "")
 
     if ($count -eq 0) {
         Write-Info "No SFFMC entries found in config. Nothing to uninstall."
@@ -266,8 +310,23 @@ function Invoke-Uninstall {
     Copy-Item $config $backup
     Write-Ok "Backed up to $(Split-Path $backup -Leaf)"
 
+    $removeFilter = $JQ_TARGET_FILTER + @'
+
+    .plugins = [ (.plugins // [])[] | select((target | startswith($dir + "/packages/")) | not) ]
+'@
     $tmpFile = "$config.tmp"
-    & jq --arg dir "$prefix" '.plugin = [.plugin[]? | select(startswith($dir) | not)]' "$config" > $tmpFile
+    $doc = (& jq -c --arg dir $prefix $removeFilter $config)
+    if ($LASTEXITCODE -ne 0 -or -not $doc) {
+        Write-Err "Could not parse $config as JSON. Nothing written."
+        exit 2
+    }
+    Write-JsonFile -Path $tmpFile -Json $doc
+    & jq -e . $tmpFile > $null
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -Force $tmpFile
+        Write-Err "Generated config is not valid JSON - nothing written. Restore from $(Split-Path $backup -Leaf)."
+        exit 2
+    }
     Move-Item -Force $tmpFile $config
 
     Write-Ok "Removed $count SFFMC plugin(s) from $config"

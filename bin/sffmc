@@ -35,9 +35,10 @@ ${BOLD}Usage:${RESET} sffmc <command> [options]
 
 ${BOLD}Commands:${RESET}
   init [--minimal|--all|--only <pkg,...>|--yes]
-                              Add SFFMC plugin paths to opencode.json.
-                              --minimal (default): 4 packages (2 composites + 2 most-used standalones)
-                              --all:            all 5 packages
+                              Add SFFMC plugin directories to opencode.json
+                              (OpenCode v2: the "plugins" key).
+                              --minimal (default): safety, memory, runtime, cognition
+                              --all:            every installable plugin package
                               --only p1,p2,...: specific packages
                               --yes:            skip confirmation prompt
   update                      git pull + re-init
@@ -46,9 +47,14 @@ ${BOLD}Commands:${RESET}
   path                        Print install directory
   help                        Show this help
 
+${BOLD}Notes:${RESET}
+  OpenCode v2 loads plugin DIRECTORIES: each entry names a directory whose
+  index.ts default-exports a plugin. Cognition ships three ids, so it takes
+  three entries. "utilities" is a shared library, not a plugin entry.
+
 ${BOLD}Examples:${RESET}
   sffmc init                  # Default: safety, memory, runtime, cognition
-  sffmc init --all            # All 5 packages (2 composite + 3 standalone)
+  sffmc init --all            # Every installable plugin package
   sffmc init --only runtime,cognition,safety  # Specific packages
   sffmc init --yes            # Skip confirmation
   sffmc update                # Pull latest + re-sync config
@@ -58,11 +64,16 @@ ${BOLD}Examples:${RESET}
 ${BOLD}Environment:${RESET}
   SFFMC_INSTALL_DIR   Override install directory
   SFFMC_AUTO_YES      Skip confirmation prompts (same as --yes)
+  OPENCODE_CONFIG     Use this opencode.json instead of auto-detection
 EOF
 }
 
 # --- detect opencode config path -----------------------------------
 detect_config() {
+  if [ -n "${OPENCODE_CONFIG:-}" ]; then
+    echo "$OPENCODE_CONFIG"
+    return
+  fi
   local config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json"
   if [ ! -f "$config" ]; then
     config="$HOME/.config/opencode/opencode.json"
@@ -70,39 +81,54 @@ detect_config() {
   echo "$config"
 }
 
-# --- list of all plugin directories (relative to SFFMC_DIR) --------
-PLUGIN_DIRS=(
-  "packages/runtime/src/index.ts"
-  "packages/cognition/src/index.ts"
-  "packages/safety/src/index.ts"
-  "packages/memory/src/index.ts"
-  "packages/utilities/src/index.ts"
+# --- plugin directories per package (relative to SFFMC_DIR) ---------
+# OpenCode v2 loads DIRECTORIES, not files: the loader resolves `index.ts`
+# (or `server.ts`) inside the directory and drops a path that is a file,
+# logging only "configured plugin path must be a directory". Cognition ships
+# three independent plugin ids, so it maps to three directories.
+declare -A PKG_DIRS=(
+  [safety]="packages/safety/src"
+  [memory]="packages/memory/src"
+  [runtime]="packages/runtime/src"
+  [cognition]="packages/cognition/src/max-mode/src
+packages/cognition/src/compose/src
+packages/cognition/src/health/src"
 )
 
-# Package name → index mapping
-declare -A PKG_INDEX
-for i in "${!PLUGIN_DIRS[@]}"; do
-  pkg_name="$(basename "$(dirname "$(dirname "${PLUGIN_DIRS[$i]}")")")"
-  PKG_INDEX["$pkg_name"]=$i
-done
+# Package names in install order (cognition expands to three entries).
+MINIMAL_PKGS="safety,memory,runtime,cognition"
+ALL_PKGS="safety,memory,runtime,cognition"
 
-# Resolve wanted plugin paths (comma-separated names) → plugin_path list
+# Resolve wanted plugin paths (comma-separated names) → absolute directories
 resolve_plugins() {
   local names="$1"  # comma-separated
   local IFS=','
   local -a result=()
+  local name dir
   for name in $names; do
     name="${name#"${name%%[![:space:]]*}"}"  # trim leading
     name="${name%"${name##*[![:space:]]}"}"  # trim trailing
     if [ -z "$name" ]; then continue; fi
-    if [ -n "${PKG_INDEX[$name]:-}" ]; then
-      result+=("file://${SFFMC_DIR}/${PLUGIN_DIRS[${PKG_INDEX[$name]}]}")
+    if [ -n "${PKG_DIRS[$name]:-}" ]; then
+      while IFS= read -r dir; do
+        [ -n "$dir" ] && result+=("${SFFMC_DIR}/${dir}")
+      done <<< "${PKG_DIRS[$name]}"
+    elif [ "$name" = "utilities" ]; then
+      warn "utilities is a shared library, not a plugin entry — nothing to add"
     else
       warn "Unknown package: $name (skipping)"
     fi
   done
   printf '%s\n' "${result[@]}"
 }
+
+# jq prelude: an entry is a string path or {"package": ..., "options": ...}.
+# Returns the path/package of an entry, without the file:// scheme.
+JQ_TARGET='def target: if type=="string" then (ltrimstr("file://") | rtrimstr("/")) elif type=="object" then (.package // "") else "" end;'
+
+# v1 entries pointed at files inside this repo. v2 drops them silently, so
+# init rewrites them to the matching directory instead of leaving them behind.
+JQ_V1_FILE='def sffmc_v1_file: (type=="string") and ((target | startswith($dir + "/packages/")) and (target | endswith("/index.ts")));'
 
 # --- init subcommand -----------------------------------------------
 cmd_init() {
@@ -147,16 +173,24 @@ cmd_init() {
     exit 2
   fi
 
+  # v2 migrated the v1 key to "plugins"; a leftover v1 list is inert but
+  # confusing, so point it out rather than editing it behind the user's back.
+  local legacy_count
+  legacy_count="$(jq -r 'if (.plugin | type) == "array" then (.plugin | length) else 0 end' "$config" 2>/dev/null || echo 0)"
+  if [ "${legacy_count:-0}" -gt 0 ]; then
+    warn "This config still has a v1 \"plugin\" list ($legacy_count entries). OpenCode v2 reads \"plugins\"; the v1 key is left untouched."
+  fi
+
   # Determine plugin paths to add
   local -a wanted=()
   case "$mode" in
     minimal)
-      mapfile -t wanted < <(resolve_plugins "safety,memory,runtime,cognition")
-      info "Minimal install: adding 2 composites (safety, memory) + 2 standalones (runtime, cognition)"
+      mapfile -t wanted < <(resolve_plugins "$MINIMAL_PKGS")
+      info "Minimal install: safety, memory, runtime + 3 cognition plugins"
       ;;
     all)
-      mapfile -t wanted < <(resolve_plugins "safety,memory,runtime,cognition,utilities")
-      info "Full install: adding all 5 packages (2 composite + 3 standalone)"
+      mapfile -t wanted < <(resolve_plugins "$ALL_PKGS")
+      info "Full install: every installable plugin package (utilities is a library)"
       ;;
     only)
       mapfile -t wanted < <(resolve_plugins "$only")
@@ -185,66 +219,49 @@ cmd_init() {
     fi
   fi
 
+  # Plan the edit before touching anything: drop stale v1 file entries and
+  # append the directories that are not listed yet. Nothing is written when
+  # the plan changes nothing, so a second run is a true no-op.
+  local add_json plan added removed
+  add_json="$(printf '%s\n' "${wanted[@]}" | jq -R . | jq -s .)"
+  plan="$(jq -c --arg dir "$SFFMC_DIR" --argjson add "$add_json" \
+    "${JQ_TARGET}${JQ_V1_FILE}"'
+    . as $cfg
+    | [ ($cfg.plugins // [])[] | select(sffmc_v1_file | not) ] as $kept
+    | [ $add[] | select(. as $a | ([ $kept[] | target ] | index($a)) == null) ] as $missing
+    | { doc: ($cfg + { plugins: ($kept + $missing) }),
+        added: ($missing | length),
+        removed: ((($cfg.plugins // []) | length) - ($kept | length)) }' "$config")"
+
+  added="$(echo "$plan" | jq -r '.added')"
+  removed="$(echo "$plan" | jq -r '.removed')"
+
+  if [ "$added" -eq 0 ] && [ "$removed" -eq 0 ]; then
+    ok "All requested plugins already in config. Nothing to do."
+    exit 0
+  fi
+
+  if [ "$removed" -gt 0 ]; then
+    info "Replacing $removed v1 file path(s) with v2 plugin directories"
+  fi
+
   # Backup
   local backup="${config}.bak-sffmc-$(date +%Y%m%d-%H%M%S)"
   cp "$config" "$backup"
   ok "Backed up config to $(basename "$backup")"
 
-  # Ensure plugin array exists
-  local has_plugin
-  has_plugin=$(jq -r 'has("plugin")' "$config")
-  if [ "$has_plugin" != "true" ]; then
-    info "Adding \"plugin\" array to config..."
-    config_content="$(cat "$config")"
-    echo "$config_content" | jq '. + {"plugin": []}' > "$config"
+  # Write back atomically, then prove the result parses
+  echo "$plan" | jq '.doc' > "${config}.tmp"
+  if ! jq -e . "${config}.tmp" >/dev/null 2>&1; then
+    rm -f "${config}.tmp"
+    err "Generated config is not valid JSON — nothing written. Restore from $(basename "$backup")."
+    exit 2
   fi
-
-  # Get current plugins
-  local -a current_plugins
-  mapfile -t current_plugins < <(jq -r '.plugin[]?' "$config" 2>/dev/null || true)
-
-  # Check which wanted plugins already exist
-  local added=0 skipped=0
-  local -a to_add=()
-  for p in "${wanted[@]}"; do
-    local found=0
-    for c in "${current_plugins[@]}"; do
-      if [ "$c" = "$p" ]; then
-        found=1
-        break
-      fi
-    done
-    if [ $found -eq 0 ]; then
-      to_add+=("$p")
-    else
-      info "Already present: $p (skipping)"
-      skipped=$((skipped + 1))
-    fi
-  done
-
-  if [ ${#to_add[@]} -eq 0 ]; then
-    ok "All requested plugins already in config. Nothing to do."
-    exit 0
-  fi
-
-  # Build new plugin array
-  local -a new_plugins=()
-  for c in "${current_plugins[@]}"; do
-    [ -n "$c" ] && new_plugins+=("$c")
-  done
-  for p in "${to_add[@]}"; do
-    new_plugins+=("$p")
-    added=$((added + 1))
-  done
-
-  # Write back
-  jq --argjson plugins "$(printf '%s\n' "${new_plugins[@]}" | jq -R . | jq -s .)" \
-    '.plugin = $plugins' "$config" > "${config}.tmp"
   mv "${config}.tmp" "$config"
 
-  ok "Added $added new plugin(s) to $config"
-  if [ $skipped -gt 0 ]; then
-    info "Skipped $skipped already-present plugin(s)"
+  ok "Added $added plugin directory entry/entries to $config"
+  if [ "$removed" -gt 0 ]; then
+    info "Removed $removed stale v1 file path(s)"
   fi
   echo ""
   info "Restart OpenCode for changes to take effect."
@@ -278,9 +295,10 @@ cmd_uninstall() {
     exit 2
   fi
 
-  # Count SFFMC entries
+  # Count SFFMC entries (v2 "plugins"; also understands {"package": ...})
   local count
-  count=$(jq -r --arg dir "$SFFMC_DIR" '[.plugin[]? | select(startswith("file://\($dir)/"))] | length' "$config")
+  count=$(jq -r --arg dir "$SFFMC_DIR" "${JQ_TARGET}"'
+    [ (.plugins // [])[] | select(target | startswith($dir + "/packages/")) ] | length' "$config")
   if [ "$count" -eq 0 ]; then
     info "No SFFMC entries found in config. Nothing to uninstall."
     exit 0
@@ -299,7 +317,14 @@ cmd_uninstall() {
   ok "Backed up to $(basename "$backup")"
 
   # Filter out SFFMC entries
-  jq --arg dir "$SFFMC_DIR" '.plugin = [.plugin[]? | select(startswith("file://\($dir)/") | not)]' "$config" > "${config}.tmp"
+  jq --arg dir "$SFFMC_DIR" "${JQ_TARGET}"'
+    .plugins = [ (.plugins // [])[] | select((target | startswith($dir + "/packages/")) | not) ]' \
+    "$config" > "${config}.tmp"
+  if ! jq -e . "${config}.tmp" >/dev/null 2>&1; then
+    rm -f "${config}.tmp"
+    err "Generated config is not valid JSON — nothing written. Restore from $(basename "$backup")."
+    exit 2
+  fi
   mv "${config}.tmp" "$config"
 
   ok "Removed $count SFFMC plugin(s) from $config"

@@ -139,6 +139,27 @@ if ($missingDeps.Count -gt 0) {
     Write-Warn "Install them before running 'sffmc init'."
 }
 
+# --- dependencies ---------------------------------------------------
+# The plugins import valibot / yaml / chokidar / quickjs-emscripten and the
+# workspace package @sffmc/utilities; a fresh clone has no node_modules.
+if (Get-Command bun -ErrorAction SilentlyContinue) {
+    Write-Info "Installing workspace dependencies (bun install)..."
+    Push-Location $SFFMC_INSTALL_DIR
+    try {
+        bun install --frozen-lockfile 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Ok "Dependencies installed"
+        } else {
+            Write-Warn "bun install failed — plugins may not load."
+            Write-Warn "  Re-run: cd $SFFMC_INSTALL_DIR; bun install"
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Warn "bun not found — skipping dependency install. Plugins cannot load without it."
+}
+
 # --- init -----------------------------------------------------------
 $CLI = Join-Path $SFFMC_INSTALL_DIR "bin\sffmc.bat"
 if (-not (Test-Path $CLI)) {
