@@ -15,15 +15,35 @@ import {
   _findLRUVictim,
   CheckpointTooLargeError,
 } from "../src/extra/checkpoint.ts";
+import type { CheckpointToolResult } from "../src/extra/checkpoint/types.ts";
 import type { SessionBufferEntry } from "../src/extra/checkpoint.ts";
 import * as v from "valibot";
 import { CheckpointHeaderV2Schema } from "../src/extra/checkpoint/types.ts";
+import {
+  decodeToolResult,
+  makeMessage,
+  makeSessionContext,
+  type JsonValue,
+  type SessionContextEvent,
+  type ToolAfterEvent,
+} from "./_fake-v2-ctx.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function makeToolCtx(overrides: Partial<{ tool: string; sessionID: string; callID: string }> = {}) {
+interface ToolCtxLike {
+  tool: string;
+  sessionID: string;
+  callID: string;
+}
+
+interface ResultLike {
+  output: JsonValue;
+  metadata?: { args?: JsonValue; [key: string]: JsonValue };
+}
+
+function makeToolCtx(overrides: Partial<ToolCtxLike> = {}): ToolCtxLike {
   return {
     tool: overrides.tool ?? "bash",
     sessionID: overrides.sessionID ?? "test-session-1",
@@ -31,11 +51,44 @@ function makeToolCtx(overrides: Partial<{ tool: string; sessionID: string; callI
   };
 }
 
-function makeResult(overrides: Partial<{ output: unknown; metadata: unknown }> = {}) {
+function makeResult(overrides: Partial<{ output: JsonValue; metadata: JsonValue }> = {}): ResultLike {
   return {
     output: overrides.output ?? "ok\n",
-    metadata: overrides.metadata ?? { args: { command: "ls" } },
+    metadata: v.is(v.object({ args: v.optional(v.any()) }), overrides.metadata)
+      ? overrides.metadata
+      : { args: { command: "ls" } },
   };
+}
+
+/** Adapt the pre-v2 two-argument capture call to the native execute.after event. */
+function callAfterFor(cp: ReturnType<typeof createCheckpointTool>) {
+  return async (ctx: ToolCtxLike, result: ResultLike): Promise<void> => {
+    const event: ToolAfterEvent = {
+      tool: ctx.tool,
+      sessionID: ctx.sessionID,
+      id: ctx.callID,
+      input: result.metadata?.args ?? {},
+      status: "completed",
+      result: {
+        content: v.is(v.string(), result.output) ? result.output : JSON.stringify(result.output),
+        metadata: result.metadata,
+      },
+    };
+    const hook = cp.hooks["execute.after"];
+    if (!hook) throw new Error("expected execute.after hook");
+    await hook(event);
+  };
+}
+
+/** Decode the v2 `{ content }` envelope so behavioural assertions keep a domain result. */
+function decodedFactory(
+  config: Parameters<typeof createCheckpointTool>[0],
+): ReturnType<typeof createCheckpointTool> {
+  const cp = createCheckpointTool(config);
+  const execute = cp.tool.execute;
+  cp.tool.execute = async (input) =>
+    decodeToolResult<CheckpointToolResult>(await execute(input));
+  return cp;
 }
 
 // ---------------------------------------------------------------------------
@@ -74,8 +127,8 @@ describe("checkpoint", () => {
   /** Helper: build a factory and remember it so beforeEach/afterAll can clean up.
    *  Returns the factory verbatim — tests use cp.flushSession() / cp.flushAll()
    *  for per-instance flushing (replaces the old module-level functions). */
-  function makeFactory(config: { enabled: boolean; dir?: string }) {
-    const cp = createCheckpointTool(config);
+  function makeFactory(config: Parameters<typeof createCheckpointTool>[0]) {
+    const cp = decodedFactory(config);
     lastFactory = cp;
     return cp;
   }
@@ -88,8 +141,8 @@ describe("checkpoint", () => {
     it("buffers tool.execute.after calls in memory", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(makeToolCtx(), makeResult());
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(makeToolCtx(), makeResult());
+      await callAfterFor(cp)(
         makeToolCtx({ callID: "call-002" }),
         makeResult({ metadata: { args: { file: "test.txt" } } }),
       );
@@ -101,8 +154,8 @@ describe("checkpoint", () => {
     it("flushes buffer to disk as JSONL when flushSession called", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(makeToolCtx(), makeResult());
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(makeToolCtx(), makeResult());
+      await callAfterFor(cp)(
         makeToolCtx({ callID: "call-002" }),
         makeResult({ output: "result2", metadata: { args: { path: "/tmp" } } }),
       );
@@ -116,20 +169,28 @@ describe("checkpoint", () => {
       expect(calls.length).toBe(2);
       expect(calls[0].tool).toBe("bash");
       expect(calls[0].args).toEqual({ command: "ls" });
-      expect(calls[0].result).toBe("ok\n");
+      expect(calls[0].result).toEqual({
+        status: "completed",
+        content: "ok\n",
+        metadata: { args: { command: "ls" } },
+      });
       expect(calls[0].callID).toBe("call-001");
       expect(calls[0].timestamp).toBeTypeOf("number");
 
       expect(calls[1].tool).toBe("bash");
       expect(calls[1].args).toEqual({ path: "/tmp" });
-      expect(calls[1].result).toBe("result2");
+      expect(calls[1].result).toEqual({
+        status: "completed",
+        content: "result2",
+        metadata: { args: { path: "/tmp" } },
+      });
       expect(calls[1].callID).toBe("call-002");
     });
 
     it("writes header with version 2 on first flush", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(makeToolCtx(), makeResult());
+      await callAfterFor(cp)(makeToolCtx(), makeResult());
       cp.flushSession("test-session-1");
 
       const raw = readFileSync(filePath("test-session-1"), "utf-8");
@@ -147,10 +208,10 @@ describe("checkpoint", () => {
     it("appends on subsequent flushes without duplicating header", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(makeToolCtx({ callID: "c1" }), makeResult());
+      await callAfterFor(cp)(makeToolCtx({ callID: "c1" }), makeResult());
       cp.flushSession("test-session-1");
 
-      await cp.hooks["tool.execute.after"]!(makeToolCtx({ callID: "c2" }), makeResult());
+      await callAfterFor(cp)(makeToolCtx({ callID: "c2" }), makeResult());
       cp.flushSession("test-session-1");
 
       const raw = readFileSync(filePath("test-session-1"), "utf-8");
@@ -167,14 +228,27 @@ describe("checkpoint", () => {
       expect(headers.length).toBe(1);
     });
 
+    it("cleanup flushes buffered sessions and stops the periodic timer", async () => {
+      const cp = makeFactory({ enabled: true });
+      await callAfterFor(cp)(
+        makeToolCtx({ sessionID: "cleanup-ses", callID: "cl-1" }),
+        makeResult({ output: "cleanup-out" }),
+      );
+      expect(existsSync(filePath("cleanup-ses"))).toBe(false);
+      cp.cleanup();
+      expect(existsSync(filePath("cleanup-ses"))).toBe(true);
+      expect(readToolCalls("cleanup-ses")[0]?.callID).toBe("cl-1");
+      cp.cleanup(); // idempotent
+    });
+
     it("flushAll flushes all sessions", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "s1", callID: "c1" }),
         makeResult(),
       );
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "s2", callID: "c2" }),
         makeResult({ output: "s2-out" }),
       );
@@ -196,11 +270,11 @@ describe("checkpoint", () => {
     it("reconstructs messages from checkpoint file", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ callID: "r1" }),
         makeResult({ output: "result-a", metadata: { args: { a: 1 } } }),
       );
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ tool: "glob", callID: "r2" }),
         makeResult({ output: ["f1.ts"], metadata: { args: { pattern: "*.ts" } } }),
       );
@@ -311,11 +385,11 @@ describe("checkpoint", () => {
     it("returns session IDs with checkpoint files", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "ses-a", callID: "c1" }),
         makeResult(),
       );
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "ses-b", callID: "c2" }),
         makeResult(),
       );
@@ -347,7 +421,7 @@ describe("checkpoint", () => {
     it("removes checkpoint file and returns { deleted: true }", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "to-delete", callID: "c1" }),
         makeResult(),
       );
@@ -380,94 +454,98 @@ describe("checkpoint", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Auto-restore via messages.transform
+  // Auto-restore via the native context hook
   // -----------------------------------------------------------------------
 
+  async function runContext(
+    cp: ReturnType<typeof createCheckpointTool>,
+    sessionID: string,
+    messages: SessionContextEvent["messages"],
+  ): Promise<SessionContextEvent> {
+    const event = makeSessionContext(sessionID, messages);
+    const hook = cp.hooks["context"];
+    if (!hook) throw new Error("expected context hook");
+    await hook(event);
+    return event;
+  }
+
   describe("auto-restore", () => {
-    it("injects reconstructed messages when marker found", async () => {
+    it("injects reconstructed checkpoint history into system parts when marker found", async () => {
       const cp = makeFactory({ enabled: true });
 
-      // First create a checkpoint
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "auto-ses", callID: "ar1" }),
         makeResult({ output: "auto-result", metadata: { args: { x: 42 } } }),
       );
       cp.flushSession("auto-ses");
 
-      // Now simulate messages with marker
-      const messages: Array<{ role: string; content: string }> = [
-        { role: "user", content: "do something" },
-        { role: "system", content: "<!-- EXTRA_RESTORE: auto-ses -->" },
-        { role: "user", content: "continue" },
-      ];
+      const event = await runContext(cp, "auto-session", [
+        makeMessage("user", "do something"),
+        makeMessage("system", "<!-- EXTRA_RESTORE: auto-ses -->"),
+        makeMessage("user", "continue"),
+      ]);
 
-      await cp.hooks["experimental.chat.messages.transform"]!({}, { messages });
-
-      // Marker message (sole content → empty after removal) is replaced with restored messages
-      // Original: [user, system(marker), user] → after: [user, assistant(restored), user]
-      expect(messages.length).toBe(3);
-      const assistantMsgs = messages.filter((m) => m.role === "assistant");
-      expect(assistantMsgs.length).toBe(1);
-      expect(assistantMsgs[0].content).toContain("bash");
-      expect(assistantMsgs[0].content).toContain('"auto-result"');
-      expect(assistantMsgs[0].content).toContain('{"x":42}');
+      expect(event.messages).toHaveLength(3);
+      const restored = event.messages[1];
+      expect(restored.role).toBe("assistant");
+      const restoredText = restored.content[0]?.text ?? "";
+      expect(restoredText).toContain("bash");
+      expect(restoredText).toContain("auto-result");
+      expect(restoredText).toContain('"x":42');
+      expect(event.messages.some((m) => m.content.some((p) => p.text.includes("EXTRA_RESTORE")))).toBe(
+        false,
+      );
     });
 
     it("removes marker but does not inject when checkpoint missing", async () => {
       const cp = makeFactory({ enabled: true });
 
-      const messages: Array<{ role: string; content: string }> = [
-        { role: "user", content: "hello <!-- EXTRA_RESTORE: missing --> world" },
-      ];
+      const event = await runContext(cp, "missing-session", [
+        makeMessage("user", "hello <!-- EXTRA_RESTORE: missing --> world"),
+      ]);
 
-      await cp.hooks["experimental.chat.messages.transform"]!({}, { messages });
-
-      expect(messages.length).toBe(1);
-      expect(messages[0].content).toBe("hello  world");
+      expect(event.messages).toHaveLength(1);
+      expect(event.messages[0].content[0]?.text).toBe("hello  world");
     });
 
     it("handles multiple messages, only acts on first marker", async () => {
       const cp = makeFactory({ enabled: true });
 
-      // Create checkpoint
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "multi", callID: "m1" }),
         makeResult({ output: "m-out" }),
       );
       cp.flushSession("multi");
 
-      const messages: Array<{ role: string; content: string }> = [
-        { role: "user", content: "first" },
-        { role: "system", content: "<!-- EXTRA_RESTORE: multi -->" },
-        { role: "system", content: "<!-- EXTRA_RESTORE: multi -->" },
-      ];
+      const event = await runContext(cp, "multi-session", [
+        makeMessage("user", "first"),
+        makeMessage("system", "<!-- EXTRA_RESTORE: multi -->"),
+        makeMessage("system", "<!-- EXTRA_RESTORE: multi -->"),
+      ]);
 
-      await cp.hooks["experimental.chat.messages.transform"]!({}, { messages });
-
-      // Second marker should be untouched (only first processed)
-      expect(messages.some((m) => m.content.includes("EXTRA_RESTORE"))).toBe(true);
-      expect(messages.filter((m) => m.role === "assistant").length).toBe(1);
+      expect(event.messages.filter((m) => m.content.some((p) => p.text.includes("EXTRA_RESTORE")))).toHaveLength(
+        1,
+      );
+      expect(event.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+      expect(event.messages.find((m) => m.role === "assistant")?.content[0]?.text).toContain("m-out");
     });
 
-    it("appends restored messages after content when marker is not sole content", async () => {
+    it("removes the marker from surrounding content when it is not alone", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "not-sole", callID: "ns1" }),
         makeResult({ output: "partial" }),
       );
       cp.flushSession("not-sole");
 
-      const messages: Array<{ role: string; content: string }> = [
-        { role: "user", content: "prefix <!-- EXTRA_RESTORE: not-sole --> suffix" },
-      ];
+      const event = await runContext(cp, "not-sole-session", [
+        makeMessage("user", "prefix <!-- EXTRA_RESTORE: not-sole --> suffix"),
+      ]);
 
-      await cp.hooks["experimental.chat.messages.transform"]!({}, { messages });
-
-      // Marker removed from content, restored messages inserted after
-      expect(messages.length).toBe(2);
-      expect(messages[0].content).toBe("prefix  suffix");
-      expect(messages[1].role).toBe("assistant");
+      expect(event.messages[0].content[0]?.text).toBe("prefix  suffix");
+      expect(event.messages[1]?.role).toBe("assistant");
+      expect(event.messages[1]?.content[0]?.text).toContain("partial");
     });
   });
 
@@ -484,14 +562,14 @@ describe("checkpoint", () => {
       expect(result).toEqual({ ok: true, skipped: true, reason: "feature disabled" });
     });
 
-    it("tool.execute.after hook is undefined when disabled", () => {
+    it("execute.after hook is undefined when disabled", () => {
       const cp = makeFactory({ enabled: false });
-      expect(cp.hooks["tool.execute.after"]).toBeUndefined();
+      expect(cp.hooks["execute.after"]).toBeUndefined();
     });
 
-    it("messages.transform hook is undefined when disabled", () => {
+    it("context hook is undefined when disabled", () => {
       const cp = makeFactory({ enabled: false });
-      expect(cp.hooks["experimental.chat.messages.transform"]).toBeUndefined();
+      expect(cp.hooks["context"]).toBeUndefined();
     });
 
     it("tool.execute with args still returns skipped when disabled", async () => {
@@ -570,7 +648,7 @@ describe("checkpoint", () => {
     it("handles malformed lines in JSONL gracefully during read", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "malformed", callID: "g1" }),
         makeResult({ output: "good" }),
       );
@@ -610,7 +688,7 @@ describe("checkpoint", () => {
     it("result.metadata.args is captured as tool call args", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ tool: "grep", sessionID: "grep-ses", callID: "grep-1" }),
         { output: "line1\nline2", metadata: { args: { pattern: "TODO", path: "./src" } } },
       );
@@ -625,7 +703,7 @@ describe("checkpoint", () => {
     it("args default to {} when metadata is missing", async () => {
       const cp = makeFactory({ enabled: true });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "no-meta-ses", callID: "no-meta" }),
         { output: "done" },
       );
@@ -675,7 +753,7 @@ describe("checkpoint", () => {
       const customDir = mkdtempSync(join(tmpdir(), "sffmc-custom-cp-"));
       const cp = makeFactory({ enabled: true, dir: customDir });
 
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "custom-ses", callID: "c1" }),
         makeResult(),
       );
@@ -714,20 +792,17 @@ describe("checkpoint", () => {
   // -----------------------------------------------------------------------
 
   describe("shape contract", () => {
-    it("returns { tool, hooks } with expected keys", () => {
-      const result = makeFactory({ enabled: false });
-      expect(result.tool).toBeDefined();
+    it("returns { tool, hooks, cleanup } with v2 descriptor keys", () => {
+      const result = createCheckpointTool({ enabled: false });
+      expect(result.tool.name).toBe("extra_checkpoint");
+      expect(result.tool.input.type).toBe("object");
+      expect(result.tool.input.properties?.action).toBeDefined();
+      expect(result.tool.input.properties?.sessionID).toBeDefined();
+      expect(result.tool.input.required).toEqual(["action"]);
+      expect(result.tool.parameters).toBeUndefined();
       expect(result.hooks).toBeDefined();
-      // SAFETY: invariant — see caller justification
-      expect((result.tool as { parameters: { type: string } }).parameters.type).toBe("object");
-      // SAFETY: invariant — see caller justification
-      expect((result.tool.parameters as { properties: Record<string, import("../src/extra/checkpoint/types.ts").JSONValue> }).properties.action).toBeDefined();
-      // SAFETY: invariant — see caller justification
-      expect((result.tool.parameters as { properties: Record<string, import("../src/extra/checkpoint/types.ts").JSONValue> }).properties.sessionID).toBeDefined();
-      expect(result.tool.parameters.required).toEqual(["action"]);
-      // Regression: no `name` field
-      // SAFETY: invariant — see caller justification
-      expect((result.tool as Record<string, import("../src/extra/checkpoint/types.ts").JSONValue>).name).toBeUndefined();
+      expect(result.cleanup).toBeFunction();
+      result.cleanup();
     });
   });
 
@@ -860,24 +935,24 @@ describe("checkpoint", () => {
       // the existing implementation; the early return on empty is
       // an optimization).
       for (let i = 0; i < 50; i++) {
-        await cp.hooks["tool.execute.after"]!(
+        await callAfterFor(cp)(
           makeToolCtx({ sessionID: `s-${String(i).padStart(2, "0")}`, callID: `c-${i}` }),
           makeResult(),
         );
       }
 
       // Touch a few middle sessions to verify they survive eviction.
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "s-25", callID: "c-25-touch" }),
         makeResult(),
       );
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "s-30", callID: "c-30-touch" }),
         makeResult(),
       );
 
       // Insert a 51st session — this triggers eviction of the LRU.
-      await cp.hooks["tool.execute.after"]!(
+      await callAfterFor(cp)(
         makeToolCtx({ sessionID: "s-newcomer", callID: "c-newcomer" }),
         makeResult(),
       );
@@ -1030,25 +1105,16 @@ describe("checkpoint", () => {
         makeOversizeFile("oversize-auto", oversizeDir, 200);
 
         const cp = makeFactory({ enabled: true, dir: oversizeDir, maxFileSize: 100 });
-        const hook = cp.hooks["experimental.chat.messages.transform"];
-        expect(hook).toBeDefined();
-        if (!hook) return;
-
-        const data = {
-          messages: [
-            {
-              role: "user",
-              content: "before <!-- EXTRA_RESTORE: oversize-auto --> after",
-            },
-          ],
-        };
-        await hook({}, data);
+        const event = await runContext(cp, "oversize-session", [
+          makeMessage("user", "before <!-- EXTRA_RESTORE: oversize-auto --> after"),
+        ]);
 
         // Marker is stripped; the surrounding text remains; no restored
         // messages spliced in.
-        expect(data.messages.length).toBe(1);
-        expect(data.messages[0].content).toBe("before  after");
-        expect(data.messages[0].content).not.toContain("EXTRA_RESTORE");
+        expect(event.messages.length).toBe(1);
+        expect(event.messages[0].content[0]?.text).toBe("before  after");
+        expect(event.messages[0].content[0]?.text).not.toContain("EXTRA_RESTORE");
+        expect(event.messages).toHaveLength(1);
       } finally {
         rmSync(oversizeDir, { recursive: true, force: true });
       }

@@ -3,26 +3,36 @@
 //
 // Memory sub-feature: Memory + Context Recon 8K. Stores memories in SQLite,
 // extracts on watch, and injects a recon summary (top memories + AGENTS.md +
-// recent chat tail) at the start of every new session via
-// experimental.chat.messages.transform.
+// recent chat tail) at the start of every new session.
 //
-// Extracted from index.ts ( release split) so the MSP can compose it via runtime hook().
+// v2 migration: this module no longer builds a hook map. It exports the
+// internal `registerMemory` entry point which initializes the DB/watcher and
+// returns a single `context` handler plus a cleanup function. The root plugin
+// registers exactly one context callback so checkpoint restore → recon →
+// judge ordering is deterministic (the host only guarantees cross-plugin
+// ordering, not multiple registrations inside one plugin).
 
 import { init, topByImportance, type MemoryDB } from "./memory"
-import { buildRecon, tailFromMessages, RECON_AGENTS_BUDGET } from "./recon"
+import {
+  buildRecon,
+  tailFromV2Messages,
+  RECON_AGENTS_BUDGET,
+} from "./recon"
 import { startWatcher } from "./watcher"
 import {
   loadConfig,
-  type PluginContext,
   createLogger,
   DEFAULT_MEMORY_DB_PATH,
-  HOOK_CHAT_MESSAGES_TRANSFORM,
   SESSION_CREATED,
 } from "@sffmc/utilities";
 import { readFileSync, existsSync, mkdirSync, statSync } from "fs"
 import { resolve, dirname } from "path"
+import * as v from "valibot";
 import { AGENTS_FILE } from "./constants.ts";
-import type { ChatMessage, JSONValue } from "./extra/checkpoint/types.ts";
+import type {
+  ContextEvent,
+  MemoryContext,
+} from "./extra/checkpoint/types.ts";
 
 export interface MemoryConfig {
   storagePath: string
@@ -65,11 +75,58 @@ export const defaultConfig: MemoryConfig = {
   watchPollIntervalMs: 100,
 }
 
-interface PluginState {
+/** Load the memory config and apply safe plugin-option overrides.
+ *
+ *  Options come from the exact SDK setup context. Only explicitly listed
+ *  string/number keys are accepted, decoded with valibot, so a typo or an
+ *  object value cannot replace a numeric/string knob. */
+export async function loadMemoryConfig(
+  ctx: MemoryContext,
+): Promise<MemoryConfig> {
+  const options = ctx.options;
+  const parsedConfigHome = v.safeParse(v.string(), options.configHome);
+  const config = await loadConfig<MemoryConfig>(
+    "memory",
+    defaultConfig,
+    parsedConfigHome.success ? { configHome: parsedConfigHome.output } : undefined,
+  );
+  return applyMemoryOverrides(config, options);
+}
+
+const MEMORY_STRING_KEYS = ["storagePath"] as const;
+const MEMORY_NUMBER_KEYS = [
+  "tailChars",
+  "reconMemoryBudget",
+  "reconCheckpointBudget",
+  "agentsMaxSize",
+  "reconTopN",
+  "watchStabilityMs",
+  "watchPollIntervalMs",
+] as const satisfies ReadonlyArray<keyof MemoryConfig>;
+
+function applyMemoryOverrides(
+  config: MemoryConfig,
+  options: MemoryContext["options"],
+): MemoryConfig {
+  const overrides: Partial<MemoryConfig> = {};
+
+  for (const key of MEMORY_STRING_KEYS) {
+    const parsed = v.safeParse(v.string(), options[key]);
+    if (parsed.success) overrides[key] = parsed.output;
+  }
+  for (const key of MEMORY_NUMBER_KEYS) {
+    const parsed = v.safeParse(v.number(), options[key]);
+    if (parsed.success) overrides[key] = parsed.output;
+  }
+
+  return { ...config, ...overrides };
+}
+
+interface MemoryState {
   db: MemoryDB | null
-  watcher: { stop: () => void } | null
-  reconNeededThisSession: boolean
-  reconInjectedThisSession: boolean
+  watcher: { stop: () => Promise<void> | void } | null
+  /** Sessions that already received their one recon injection. */
+  injected: Set<string>
   config: MemoryConfig
 }
 
@@ -111,96 +168,136 @@ export function redactInjection(content: string): string {
   return redacted
 }
 
-export const id = "memory-core"
-export const server = async (ctx: PluginContext) => {
-  const config = await loadConfig<MemoryConfig>("memory", defaultConfig)
+export interface MemoryRegistration {
+  /** Context handler: injects the recon SystemPart once per session. */
+  context: (event: ContextEvent) => Promise<void>
+  /** Stop the watcher and close the DB. Idempotent. */
+  cleanup: () => Promise<void>
+}
 
-  const state: PluginState = {
+export async function registerMemory(
+  ctx: MemoryContext,
+  config: MemoryConfig,
+  signal: AbortSignal,
+): Promise<MemoryRegistration> {
+  const state: MemoryState = {
     db: null,
     watcher: null,
-    reconNeededThisSession: false,
-    reconInjectedThisSession: false,
+    injected: new Set(),
     config,
   }
 
-  // Promise cache guards against double-init under concurrent hook calls.
-  // Concurrent ensureDB() callers get the same in-flight promise.
-  let dbPromise: Promise<MemoryDB> | null = null
   async function ensureDB(): Promise<MemoryDB> {
-    if (!dbPromise) {
-      dbPromise = (async () => {
-        ensureDir(state.config.storagePath)
-        return await init(state.config.storagePath)
-      })()
+    if (!state.db) {
+      ensureDir(state.config.storagePath)
+      state.db = await init(state.config.storagePath)
     }
-    return dbPromise
+    return state.db
   }
 
   async function ensureWatcher(): Promise<void> {
-    if (!state.watcher) {
-      const db = await ensureDB()
-      state.watcher = startWatcher(ctx.projectRoot, db, {
-        stabilityMs: state.config.watchStabilityMs,
-        pollIntervalMs: state.config.watchPollIntervalMs,
-      })
+    if (state.watcher) return;
+    const db = await ensureDB()
+    state.watcher = startWatcher(ctx.location.directory, db, {
+      stabilityMs: state.config.watchStabilityMs,
+      pollIntervalMs: state.config.watchPollIntervalMs,
+    })
+  }
+
+  let cleaned = false
+  async function cleanup(): Promise<void> {
+    if (cleaned) return;
+    cleaned = true
+    const watcher = state.watcher
+    state.watcher = null
+    if (watcher) {
+      try {
+        await watcher.stop()
+      } catch (err) {
+        log.warn("watcher close failed:", err)
+      }
+    }
+    const db = state.db
+    state.db = null
+    if (db) {
+      try {
+        db.db.close()
+      } catch (err) {
+        log.warn("db close failed:", err)
+      }
     }
   }
 
-  return {
-    config: async (_cfg: Record<string, JSONValue>) => {
-      await ensureDB()
-      await ensureWatcher()
-    },
+  try {
+    // Initialize the store and watcher during setup so a broken path surfaces
+    // at plugin load instead of on the first prompt.
+    await ensureWatcher()
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
 
-    event: async (payload: { event: string; [key: string]: JSONValue }) => {
-      if (payload.event === SESSION_CREATED) {
-        state.reconNeededThisSession = true
-        state.reconInjectedThisSession = false
-      }
-    },
+  // New sessions start with a clean recon gate. The subscription lives in the
+  // background and ends when the root setup aborts its controller.
+  void observeSessionCreated(ctx, signal, state)
 
-    [HOOK_CHAT_MESSAGES_TRANSFORM]: async (
-      _input: JSONValue,
-      data: {
-        messages: ChatMessage[]
-      },
-    ) => {
-      if (!state.reconNeededThisSession || state.reconInjectedThisSession)
-        return data
+  async function context(event: ContextEvent): Promise<void> {
+    const sessionID = String(event.sessionID)
+    if (state.injected.has(sessionID)) return
 
-      try {
-        const db = await ensureDB()
-        const memory = topByImportance(db, state.config.reconTopN)
-        const agents = loadAndRedactAgents(ctx.projectRoot, state.config.agentsMaxSize)
-        const tail = tailFromMessages(
-          data.messages.slice(-20),
-          state.config.tailChars,
-        )
+    try {
+      const db = await ensureDB()
+      const memory = topByImportance(db, state.config.reconTopN)
+      const agents = loadAndRedactAgents(
+        ctx.location.directory,
+        state.config.agentsMaxSize,
+      )
+      const tail = tailFromV2Messages(
+        event.messages.slice(-20),
+        state.config.tailChars,
+      )
 
-        const recon = buildRecon(
-          memory,
-          null,
-          "",
-          tail,
-          agents,
-          state.config.reconMemoryBudget,
-          state.config.reconCheckpointBudget,
-        )
+      const recon = buildRecon(
+        memory,
+        null,
+        "",
+        tail,
+        agents,
+        state.config.reconMemoryBudget,
+        state.config.reconCheckpointBudget,
+      )
 
-        data.messages.unshift({
-          role: "system",
-          content: recon,
-        })
+      // v2: system instructions are SystemParts on the request, not a
+      // role:"system" entry in the AI message array.
+      event.system.push({ type: "text", text: recon })
+      state.injected.add(sessionID)
+    } catch (err) {
+      log.warn("recon injection failed:", err);
+    }
+  }
 
-        state.reconInjectedThisSession = true
-        state.reconNeededThisSession = false
-      } catch (err) {
-        log.warn("recon injection failed:", err);
-      }
-      return data
-    },
-  };
-};
+  return { context, cleanup }
+}
+
+async function observeSessionCreated(
+  ctx: MemoryContext,
+  signal: AbortSignal,
+  state: MemoryState,
+): Promise<void> {
+  try {
+    for await (const event of ctx.event.subscribe({
+      types: [SESSION_CREATED] as const,
+      signal,
+    })) {
+      if (event.type !== SESSION_CREATED) continue;
+      state.injected.delete(String(event.data.sessionID))
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      log.warn(`session.created subscription ended: ${String(error)}`)
+    }
+  }
+}
 
 /**
  * Read AGENTS.md from the project root, redact prompt-injection patterns
@@ -239,5 +336,3 @@ function loadAndRedactAgents(projectRoot: string, maxSizeBytes: number): string 
   }
   return redacted
 }
-
-export default { id, server }

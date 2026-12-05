@@ -2,11 +2,12 @@
 // @sffmc/extra — Judge tool factory + auto-judge hook
 // Orchestrator + factory extracted from judge.ts (M-3 Wave 3).
 // Wires the LLM call, the stream variant, the fallback heuristic,
-// and the experimental chat-messages transform hook.
+// and the session context hook (auto-judge).
 
 import { createLogger } from "@sffmc/utilities";
 import { callJudge, callJudgeStream } from "./judge-llm.ts";
 import { extractCandidatesFromMessages } from "./judge-extract.ts";
+import { messageText } from "../recon.ts";
 import {
   DEFAULT_MAX_CANDIDATES,
   DEFAULT_RUBRIC,
@@ -20,7 +21,7 @@ import {
   type JudgeExecuteResult,
   type JudgeResult,
 } from "./judge-types.ts";
-import type { ChatMessage, JSONValue } from "./checkpoint/types.ts";
+import type { ContextEvent } from "./checkpoint/types.ts";
 
 const log = createLogger("extra-judge");
 
@@ -29,12 +30,13 @@ export function createJudgeTool(config: JudgeConfig) {
   const maxCandidates = clampMaxCandidates(config.maxCandidates);
 
   const tool: JudgeTool = {
+    name: "extra_judge",
     description: `Judge — multi-criteria LLM judge for evaluating candidate outputs.
 Status: ${config.enabled ? "enabled" : "disabled"}.
 When enabled, scores candidates 0-10 on correctness, completeness, conciseness, picks winner with reasoning. Model: ${config.model}.
 Set stream: true to receive partial results as they become available (useful for ${maxCandidates}+ candidates).`,
 
-    parameters: {
+    input: {
       type: "object",
       properties: {
         candidates: {
@@ -48,7 +50,12 @@ Set stream: true to receive partial results as they become available (useful for
       required: ["candidates"],
     },
 
-    execute: async (input?: JudgeInput): Promise<JudgeExecuteResult> => {
+    execute: async (input?: JudgeInput) => {
+      return { content: JSON.stringify(await executeJudge(input)) };
+    },
+  };
+
+  async function executeJudge(input?: JudgeInput): Promise<JudgeExecuteResult> {
       if (!config.enabled) {
         log.info("[extra] judge: disabled, skipping");
         return { ok: true, skipped: true, reason: "feature disabled" };
@@ -63,7 +70,7 @@ Set stream: true to receive partial results as they become available (useful for
       const effectiveRubric = (input?.rubric as string | undefined) || rubric;
 
       // Try LLM judge
-      if (config.ctx?.client?.session?.message) {
+      if (config.ctx) {
         try {
           if (input?.stream) {
             return await callJudgeStream(
@@ -100,8 +107,7 @@ Set stream: true to receive partial results as they become available (useful for
       // No client available — fallback heuristic
       log.warn("[extra] judge: no LLM client available, using fallback heuristic");
       return runJudgeFallbackHeuristic(candidates);
-    },
-  };
+  }
 
   // -------------------------------------------------------------------------
   // Auto-judge hook (opt-in, default off)
@@ -109,20 +115,23 @@ Set stream: true to receive partial results as they become available (useful for
 
   const hooks: JudgeHooks = {};
 
-  if (config.judge_auto && config.ctx?.client?.session?.message) {
-    hooks["experimental.chat.messages.transform"] = async (
-      _input: JSONValue,
-      data: { messages: ChatMessage[] },
-    ): Promise<void> => {
+  if (config.judge_auto && config.ctx) {
+    const judgeCtx = config.ctx;
+    hooks.context = async (event: ContextEvent): Promise<void> => {
       try {
-        const candidates = extractCandidatesFromMessages(data.messages);
-        if (!candidates) return data;
+        const candidates = extractCandidatesFromMessages(
+          event.messages.map((msg) => ({
+            role: msg.role,
+            content: messageText(msg.content),
+          })),
+        );
+        if (!candidates) return;
 
         const { response, latencyMs } = await callJudge(
           candidates,
           rubric,
           config.model,
-          config.ctx!,
+          judgeCtx,
         );
 
         const verdictMsg = formatJudgeVerdict(
@@ -133,18 +142,20 @@ Set stream: true to receive partial results as they become available (useful for
           latencyMs,
         );
 
-        data.messages.push({
+        // v1→v2 mapping: the judge verdict stays an assistant message whose
+        // content is a text part; recon alone owns the SystemPart injection.
+        // `id` is optional in the message shape.
+        event.messages.push({
           role: "assistant",
-          content: verdictMsg,
+          content: [{ type: "text", text: verdictMsg }],
         });
       } catch (err) {
         log.warn(`[extra] judge auto-hook: ${String(err)}`);
       }
-      return data;
     };
   }
 
-  return { tool, hooks };
+  return { tool, hooks, cleanup: () => {} };
 }
 
 // ---------------------------------------------------------------------------

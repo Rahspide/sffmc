@@ -370,10 +370,16 @@ describe("v1 auto-migration: scale + filesystem edge cases", () => {
     // First write a v2 file via the implementation's flush path
     const cp = createCheckpointTool({ enabled: true, dir });
     for (let i = 0; i < N; i++) {
-      await cp.hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID, callID: `noop-${i}` },
-        { output: `o-${i}`, metadata: { args: { i } } },
-      );
+      const hook = cp.hooks["execute.after"];
+      if (!hook) throw new Error("expected execute.after hook");
+      await hook({
+        tool: "bash",
+        sessionID,
+        id: `noop-${i}`,
+        input: { i },
+        status: "completed",
+        result: { content: `o-${i}`, metadata: { args: { i } } },
+      });
     }
     cp.flushSession(sessionID);
 

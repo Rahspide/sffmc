@@ -16,6 +16,7 @@
 // instead of `Record<string, unknown>`.
 
 import * as v from "valibot";
+import type { SffmcPlugin } from "@sffmc/utilities";
 
 // ---------------------------------------------------------------------------
 // Generic JSON-shape schema
@@ -27,7 +28,15 @@ import * as v from "valibot";
  *  in transform hooks, recursive `sanitizeValue` walker). The lazy
  *  recursion breaks the cycle between `array(JSONValueSchema)` and the
  *  object form `record(v.string(), JSONValueSchema)`. */
-export const JSONValueSchema: v.GenericSchema<unknown> = v.lazy(() =>
+export type JSONValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JSONValue[]
+  | { [key: string]: JSONValue };
+
+export const JSONValueSchema: v.GenericSchema<unknown, JSONValue> = v.lazy(() =>
   v.union([
     v.string(),
     v.number(),
@@ -37,7 +46,63 @@ export const JSONValueSchema: v.GenericSchema<unknown> = v.lazy(() =>
     v.record(v.string(), JSONValueSchema),
   ]),
 );
-export type JSONValue = v.InferOutput<typeof JSONValueSchema>;
+
+// ---------------------------------------------------------------------------
+// SDK-derived v2 hook aliases
+//
+// The v2 plugin contract is structural. These aliases are derived from the
+// installed @opencode/plugin types (same pattern as @sffmc/safety) instead of
+// the v1 utilities `PluginContext` / `RichPluginContext`. The session context
+// event is the only hook payload carrying both `system` and `messages`; its
+// messages hold part arrays, so text is read through `messageText`.
+// ---------------------------------------------------------------------------
+
+/** Exact v2 setup context from the SDK contract. */
+export type MemoryContext = Parameters<SffmcPlugin["setup"]>[0];
+
+type ToolHookEvent = Parameters<Parameters<MemoryContext["tool"]["hook"]>[1]>[0];
+
+/** Discriminated `execute.after` payload. */
+export type ToolAfterEvent = Extract<
+  ToolHookEvent,
+  { readonly status: "completed" } | { readonly status: "error" }
+>;
+
+/** Arbitrary JSON payload accepted by tool hooks (input, output, metadata). */
+export type ToolPayload = ToolCall["result"];
+/** Error payload carried by a failed `execute.after` event. */
+export type ToolErrorPayload = Extract<
+  ToolAfterEvent,
+  { readonly status: "error" }
+>["error"];
+
+/** Closed shape persisted for one tool call's status-bearing result. */
+export type CheckpointResultEnvelope = {
+  status: "completed" | "error";
+  output?: JSONValue;
+  content?: JSONValue;
+  metadata?: JSONValue;
+  error?: JSONValue;
+};
+
+export const CheckpointResultEnvelopeSchema = v.object({
+  status: v.picklist(["completed", "error"]),
+  output: v.optional(JSONValueSchema),
+  content: v.optional(JSONValueSchema),
+  metadata: v.optional(JSONValueSchema),
+  error: v.optional(JSONValueSchema),
+});
+
+type SessionHookEvent = Parameters<
+  Parameters<MemoryContext["session"]["hook"]>[1]
+>[0];
+
+/** Session `context` payload (SessionContext and its request-shaped siblings). */
+export type ContextEvent = Extract<
+  SessionHookEvent,
+  { system: unknown[]; messages: unknown[]; tools: unknown }
+>;
+export type ContextMessage = ContextEvent["messages"][number];
 
 // ---------------------------------------------------------------------------
 // ToolCall — one buffered tool call. Persisted as one JSONL body line.
@@ -179,10 +244,13 @@ export const CheckpointToolResultSchema = v.variant("ok", [
 ]);
 export type CheckpointToolResult = v.InferOutput<typeof CheckpointToolResultSchema>;
 
-/** OpenCode-style tool descriptor for the checkpoint tool. */
+/** OpenCode v2 tool descriptor for the checkpoint tool. `input` is the JSON
+ *  schema key in v2 (v1 called it `parameters`), and `execute` returns the
+ *  native `{ content }` result with the domain result JSON-encoded. */
 export interface CheckpointTool {
+  name: string;
   description: string;
-  parameters: {
+  input: {
     type: "object";
     properties: {
       action: { type: "string"; enum: string[] };
@@ -190,19 +258,14 @@ export interface CheckpointTool {
     };
     required: string[];
   };
-  execute: (args?: CheckpointToolArgs) => Promise<CheckpointToolResult>;
+  execute: (args?: CheckpointToolArgs) => Promise<{ content: string }>;
 }
 
-/** Lifecycle hooks attached by the factory when the checkpoint is enabled. */
+/** Lifecycle hooks attached by the factory when the checkpoint is enabled.
+ *  Keys match the v2 hook names the root plugin registers. */
 export interface CheckpointHooks {
-  "tool.execute.after"?: (
-    toolCtx: { tool: string; sessionID: string; callID: string },
-    result: { output?: JSONValue; title?: string; metadata?: JSONValue },
-  ) => Promise<void>;
-  "experimental.chat.messages.transform"?: (
-    _input: JSONValue,
-    data: { messages: ChatMessage[] },
-  ) => Promise<void>;
+  "execute.after"?: (event: ToolAfterEvent) => Promise<void>;
+  context?: (event: ContextEvent) => Promise<void>;
 }
 
 /** One chat message as seen by transform hooks. The unknown index

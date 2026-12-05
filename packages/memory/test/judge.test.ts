@@ -17,6 +17,14 @@ import {
   type JudgeScore,
   type JudgeStreamChunk,
 } from "../src/extra/judge.ts";
+import {
+  createFakeV2Context,
+  executeTool,
+  makeMessage,
+  makeSessionContext,
+  type JsonValue,
+  type SessionContextEvent,
+} from "./_fake-v2-ctx.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -27,28 +35,21 @@ function mockJsonResponse(scores: JudgeScore[], winner: number, reasoning: strin
   return JSON.stringify({ scores, winner, reasoning });
 }
 
-/** Create a mock ctx with a client.session.message that returns a canned response. */
-function mockCtx(cannedText: string, _latencyMs = 150): NonNullable<JudgeConfig["ctx"]> {
-  return {
-    client: {
-      session: {
-        message: async () => {
-          // Simulate latency for latencyMs measurement
-          return {
-            content: [{ type: "text", text: cannedText }],
-            usage: { totalTokens: 500 },
-          };
-        },
-      },
-    },
-  };
+/** Native v2 ctx whose stateless generate.text returns a canned response. */
+function mockCtx(cannedText: string): NonNullable<JudgeConfig["ctx"]> {
+  return createFakeV2Context({ generate: () => cannedText }).ctx;
+}
+
+function mockCtxWithCalls(cannedText: string) {
+  const fake = createFakeV2Context({ generate: () => cannedText });
+  return { fake, ctx: fake.ctx };
 }
 
 /** Default config for tests: enabled, with a mock ctx. */
 function enabledConfig(overrides: Partial<JudgeConfig> = {}): JudgeConfig {
   return {
     enabled: true,
-    model: "test-model",
+    model: "test-provider/test-model",
     rubric: "Test rubric: score on quality.",
     ctx: mockCtx(
       mockJsonResponse(
@@ -171,7 +172,7 @@ describe("execute with mocked LLM", () => {
   it("with 3 candidates returns parsed scores, winner, reasoning", async () => {
     const { tool } = createJudgeTool(enabledConfig());
     // SAFETY: invariant — see caller justification
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["output A", "output B", "output C"],
     }) as JudgeExecuteResult;
 
@@ -184,57 +185,96 @@ describe("execute with mocked LLM", () => {
     expect(result.scores[2].conciseness).toBe(7);
     expect(result.winner).toBe(2);
     expect(result.reasoning).toBe("Candidate 2 has the best balance of correctness and completeness.");
-    expect(result.model).toBe("test-model");
+    expect(result.model).toBe("test-provider/test-model");
     expect(result.latencyMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("with rubric override uses custom rubric in prompt", async () => {
-    // We verify this indirectly: create a ctx that captures the prompt sent
-    let capturedMessages: Array<{ role: string; content: string }> = [];
-
-    const cfg = enabledConfig({
-      ctx: {
-        client: {
-          session: {
-            message: async (params) => {
-              // SAFETY: invariant — see caller justification
-              capturedMessages = params.messages as Array<{ role: string; content: string }>;
-              return {
-                content: [{
-                  type: "text",
-                  text: JSON.stringify({
-                    scores: [
-                      { correctness: 8, completeness: 7, conciseness: 9 },
-                      { correctness: 6, completeness: 9, conciseness: 5 },
-                    ],
-                    winner: 0,
-                    reasoning: "Custom rubric applied.",
-                  }),
-                }],
-                usage: { totalTokens: 300 },
-              };
-            },
-          },
-        },
-      },
+  it("routes through experimental.generate.text with provider/model and a combined prompt", async () => {
+    const fake = createFakeV2Context({
+      generate: () =>
+        JSON.stringify({
+          scores: [
+            { correctness: 8, completeness: 7, conciseness: 9 },
+            { correctness: 6, completeness: 9, conciseness: 5 },
+          ],
+          winner: 0,
+          reasoning: "ok",
+        }),
+    });
+    const { tool } = createJudgeTool(
+      enabledConfig({ model: "acme/judge-large", ctx: fake.ctx }),
+    );
+    const result = await executeTool<JudgeExecuteResult>(tool, {
+      candidates: ["alpha", "beta"],
     });
 
-    const { tool } = createJudgeTool(cfg);
-    const result = await tool.execute({
+    expect(result.ok).toBe(true);
+    expect(fake.generateCalls).toHaveLength(1);
+    const call = fake.generateCalls[0];
+    expect(call.model).toEqual({ providerID: "acme", id: "judge-large" });
+    expect(call.prompt).toContain("alpha");
+    expect(call.prompt).toContain("beta");
+    expect(call.prompt).toContain("Test rubric: score on quality.");
+  });
+
+  it("omits model when config model is empty", async () => {
+    const fake = createFakeV2Context({
+      generate: () =>
+        JSON.stringify({
+          scores: [
+            { correctness: 8, completeness: 7, conciseness: 9 },
+            { correctness: 6, completeness: 9, conciseness: 5 },
+          ],
+          winner: 0,
+          reasoning: "ok",
+        }),
+    });
+    const { tool } = createJudgeTool(enabledConfig({ model: "", ctx: fake.ctx }));
+    const result = await executeTool<JudgeExecuteResult>(tool, { candidates: ["a", "b"] });
+
+    expect(result.ok).toBe(true);
+    expect(fake.generateCalls).toHaveLength(1);
+    expect(fake.generateCalls[0].model).toBeUndefined();
+  });
+
+  it("returns a controlled error for an unqualified nonempty model", async () => {
+    const fake = createFakeV2Context({ generate: () => "{}" });
+    const { tool } = createJudgeTool(enabledConfig({ model: "unqualified", ctx: fake.ctx }));
+    const result = await executeTool<JudgeExecuteResult>(tool, { candidates: ["a", "b"] });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected error");
+    expect(result.error).toContain("provider/model");
+    expect(fake.generateCalls).toHaveLength(0);
+  });
+
+  it("with rubric override uses custom rubric in prompt", async () => {
+    const fake = createFakeV2Context({
+      generate: () =>
+        JSON.stringify({
+          scores: [
+            { correctness: 8, completeness: 7, conciseness: 9 },
+            { correctness: 6, completeness: 9, conciseness: 5 },
+          ],
+          winner: 0,
+          reasoning: "Custom rubric applied.",
+        }),
+    });
+
+    const { tool } = createJudgeTool(enabledConfig({ ctx: fake.ctx }));
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["x", "y"],
       rubric: "Custom rubric: prioritize brevity!",
     });
 
     expect(result.ok).toBe(true);
-    // Verify the custom rubric was sent to the LLM
-    const systemMsg = capturedMessages.find((m) => m.role === "system");
-    expect(systemMsg).toBeDefined();
-    expect(systemMsg!.content).toContain("prioritize brevity");
+    expect(fake.generateCalls).toHaveLength(1);
+    expect(fake.generateCalls[0].prompt).toContain("prioritize brevity");
   });
 
   it("with 1 candidate returns error (min 2 required)", async () => {
     const { tool } = createJudgeTool(enabledConfig());
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["only one"],
     });
 
@@ -248,7 +288,7 @@ describe("execute with mocked LLM", () => {
       ctx: mockCtx("not json at all, just random text {broken"),
     });
     const { tool } = createJudgeTool(cfg);
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b"],
     });
 
@@ -264,7 +304,7 @@ describe("execute with mocked LLM", () => {
       model: "test",
       rubric: "test",
     });
-    const result = await tool.execute();
+    const result = await executeTool<JudgeExecuteResult>(tool);
 
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error("expected ok");
@@ -275,7 +315,7 @@ describe("execute with mocked LLM", () => {
   it("latency field present and non-negative", async () => {
     const { tool } = createJudgeTool(enabledConfig());
     // SAFETY: narrowed by !result.ok) throw new Error("expected ok" on line 267
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b", "c"],
     }) as JudgeExecuteResult;
 
@@ -346,7 +386,7 @@ describe("callJudgeStream", () => {
     await callJudgeStream(
       ["candidate A", "candidate B"],
       "test rubric",
-      "test-model",
+      "test-provider/test-model",
       ctx,
       (chunk) => chunks.push(chunk),
     );
@@ -377,7 +417,7 @@ describe("callJudgeStream", () => {
     await callJudgeStream(
       ["a", "b", "c"],
       "rubric",
-      "m",
+      "test-provider/m",
       ctx,
       (chunk) => chunks.push(chunk),
     );
@@ -396,7 +436,7 @@ describe("callJudgeStream", () => {
       await callJudgeStream(
         ["a", "b"],
         "rubric",
-        "m",
+        "test-provider/m",
         ctx,
         (chunk) => chunks.push(chunk),
       );
@@ -425,7 +465,7 @@ describe("callJudgeStream", () => {
     const result = await callJudgeStream(
       ["x", "y"],
       "rubric",
-      "m",
+      "test-provider/m",
       ctx,
       () => {}, // no-op callback
     );
@@ -434,7 +474,7 @@ describe("callJudgeStream", () => {
     expect(result.scores).toHaveLength(2);
     expect(result.winner).toBe(1);
     expect(result.reasoning).toBe("Reasoning text.");
-    expect(result.model).toBe("m");
+    expect(result.model).toBe("test-provider/m");
     expect(result.latencyMs).toBeGreaterThanOrEqual(0);
   });
 
@@ -454,7 +494,7 @@ describe("callJudgeStream", () => {
     await callJudgeStream(
       ["a", "b"],
       "r",
-      "m",
+      "test-provider/m",
       ctx,
       (chunk) => chunks.push(chunk),
     );
@@ -470,32 +510,34 @@ describe("callJudgeStream", () => {
 // ---------------------------------------------------------------------------
 
 describe("createJudgeTool shape", () => {
-  it("returns { tool, hooks }", () => {
+  it("returns { tool, hooks, cleanup }", () => {
     const result = createJudgeTool({ enabled: false, model: "m", rubric: "r" });
     expect(result.tool).toBeDefined();
     expect(result.hooks).toBeDefined();
+    expect(result.cleanup).toBeFunction();
+    result.cleanup();
   });
 
-  it("tool has no 'name' field (fix-17 regression)", () => {
+  it("tool has the v2 name field", () => {
     const { tool } = createJudgeTool({ enabled: false, model: "m", rubric: "r" });
-    // SAFETY: invariant — see caller justification
-    expect((tool as Record<string, import("../src/extra/checkpoint/types.ts").JSONValue>).name).toBeUndefined();
+    expect(tool.name).toBe("extra_judge");
   });
 
-  it("tool has description, parameters, execute", () => {
+  it("tool has name, description, input, execute", () => {
     const { tool } = createJudgeTool({ enabled: false, model: "m", rubric: "r" });
     expect(v.is(v.string(), tool.description)).toBe(true);
-    expect(tool.parameters.type).toBe("object");
-    expect(tool.parameters.properties).toBeDefined();
-    expect(tool.parameters.properties.candidates).toBeDefined();
-    expect(tool.parameters.properties.candidates.type).toBe("array");
-    expect(tool.parameters.required).toContain("candidates");
+    expect(tool.input.type).toBe("object");
+    expect(tool.input.properties).toBeDefined();
+    expect(tool.input.properties.candidates).toBeDefined();
+    expect(tool.input.properties.candidates.type).toBe("array");
+    expect(tool.input.required).toContain("candidates");
     expect(v.is(v.function_(), tool.execute)).toBe(true);
+    expect((tool as { parameters?: JsonValue }).parameters).toBeUndefined();
   });
 
   it("hooks are empty when judge_auto is not set", () => {
     const { hooks } = createJudgeTool({ enabled: true, model: "m", rubric: "r" });
-    expect(hooks["experimental.chat.messages.transform"]).toBeUndefined();
+    expect(hooks.context).toBeUndefined();
   });
 });
 
@@ -529,7 +571,7 @@ describe("judge prompt maxCandidates config", () => {
   it("omitting maxCandidates uses DEFAULT_MAX_CANDIDATES (8)", () => {
     const { tool } = createJudgeTool({ enabled: false, model: "m", rubric: "r" });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number; minItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number; minItems: number };
     expect(schema.maxItems).toBe(8);
     expect(schema.minItems).toBe(2);
     // Description mentions the default cap so callers know when streaming is worth it.
@@ -544,7 +586,7 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 12,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(12);
     expect(tool.description).toContain("12+ candidates");
   });
@@ -557,7 +599,7 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 2,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(2);
   });
 
@@ -569,13 +611,13 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 20,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(20);
   });
 
   it("execute() enforces the configured cap (maxCandidates: 4) — 5th candidate rejected", async () => {
     const { tool } = createJudgeTool(enabledConfig({ maxCandidates: 4 }));
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b", "c", "d", "e"], // 5 > configured 4
     });
     expect(result.ok).toBe(false);
@@ -598,7 +640,7 @@ describe("judge prompt maxCandidates config", () => {
     const { tool } = createJudgeTool(
       enabledConfig({ maxCandidates: 4, ctx: mockCtx(fourScoreJson) }),
     );
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b", "c", "d"],
     });
     expect(result.ok).toBe(true);
@@ -608,7 +650,7 @@ describe("judge prompt maxCandidates config", () => {
 
   it("execute() with default cap rejects 9 candidates (above 8)", async () => {
     const { tool } = createJudgeTool(enabledConfig());
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b", "c", "d", "e", "f", "g", "h", "i"], // 9
     });
     expect(result.ok).toBe(false);
@@ -618,7 +660,7 @@ describe("judge prompt maxCandidates config", () => {
 
   it("execute() still rejects < 2 candidates (lower bound unchanged)", async () => {
     const { tool } = createJudgeTool(enabledConfig({ maxCandidates: 20 }));
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["only one"],
     });
     expect(result.ok).toBe(false);
@@ -634,7 +676,7 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 0,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(2);
   });
 
@@ -646,7 +688,7 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 100,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(20);
   });
 
@@ -658,7 +700,7 @@ describe("judge prompt maxCandidates config", () => {
       maxCandidates: 12.7,
     });
     // SAFETY: invariant — see caller justification
-    const schema = tool.parameters.properties.candidates as { maxItems: number };
+    const schema = tool.input.properties.candidates as { maxItems: number };
     expect(schema.maxItems).toBe(12);
   });
 
@@ -678,13 +720,13 @@ describe("judge prompt maxCandidates config", () => {
     const { tool } = createJudgeTool(
       enabledConfig({ maxCandidates: 100, ctx: mockCtx(twentyScoreJson) }),
     );
-    const ok20 = await tool.execute({
+    const ok20 = await executeTool<JudgeExecuteResult>(tool, {
       candidates: Array.from({ length: 20 }, (_, i) => `cand-${i}`),
     });
     expect(ok20.ok).toBe(true);
     if (!ok20.ok) throw new Error("expected ok");
 
-    const bad21 = await tool.execute({
+    const bad21 = await executeTool<JudgeExecuteResult>(tool, {
       candidates: Array.from({ length: 21 }, (_, i) => `cand-${i}`),
     });
     expect(bad21.ok).toBe(false);
@@ -710,7 +752,7 @@ describe("createJudgeTool fallback heuristic (no LLM ctx)", () => {
       rubric: "r",
       // no ctx → fallback heuristic
     });
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a".repeat(100), "b".repeat(500), "c".repeat(2000)],
     });
     expect(result.ok).toBe(true);
@@ -725,7 +767,7 @@ describe("createJudgeTool fallback heuristic (no LLM ctx)", () => {
       model: "ignored-when-no-ctx",
       rubric: "r",
     });
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a".repeat(100), "b".repeat(500), "c".repeat(2000)],
     });
     if (!result.ok) throw new Error("expected ok");
@@ -752,7 +794,7 @@ describe("createJudgeTool fallback heuristic (no LLM ctx)", () => {
       model: "ignored-when-no-ctx",
       rubric: "r",
     });
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["x".repeat(50), "y".repeat(1500), "z".repeat(800)],
     });
     if (!result.ok) throw new Error("expected ok");
@@ -765,7 +807,7 @@ describe("createJudgeTool fallback heuristic (no LLM ctx)", () => {
       model: "ignored-when-no-ctx",
       rubric: "r",
     });
-    const result = await tool.execute({
+    const result = await executeTool<JudgeExecuteResult>(tool, {
       candidates: ["a", "b"],
     });
     if (!result.ok) throw new Error("expected ok");
@@ -773,133 +815,131 @@ describe("createJudgeTool fallback heuristic (no LLM ctx)", () => {
   });
 });
 
+function verdictContext(messages: SessionContextEvent["messages"]): SessionContextEvent {
+  return makeSessionContext("judge-session", messages);
+}
+
 describe("createJudgeTool auto-judge hook (judge_auto: true)", () => {
-  it("hook IS registered when judge_auto is true AND ctx has session.message()", () => {
+  it("hook IS registered when judge_auto is true AND a generate ctx exists", () => {
     const { hooks } = createJudgeTool({
       enabled: true,
-      model: "m",
+      model: "test-provider/m",
       rubric: "r",
       judge_auto: true,
       ctx: mockCtx(mockJsonResponse([{ correctness: 8, completeness: 8, conciseness: 8 }, { correctness: 7, completeness: 7, conciseness: 7 }], 0, "ok")),
     });
-    expect(hooks["experimental.chat.messages.transform"]).toBeTypeOf("function");
+    expect(hooks.context).toBeTypeOf("function");
   });
 
-  it("hook is NOT registered when judge_auto is true BUT no ctx (or no session.message)", () => {
+  it("hook is NOT registered when judge_auto is true BUT no ctx", () => {
     const { hooks } = createJudgeTool({
       enabled: true,
-      model: "m",
+      model: "test-provider/m",
       rubric: "r",
       judge_auto: true,
       // no ctx
     });
-    expect(hooks["experimental.chat.messages.transform"]).toBeUndefined();
+    expect(hooks.context).toBeUndefined();
   });
 
-  it("hook pushes a 'Judge Verdict' assistant message when a candidate marker is present", async () => {
+  it("hook appends a 'Judge Verdict' assistant text part when a candidate marker is present", async () => {
+    const { fake, ctx } = mockCtxWithCalls(
+      mockJsonResponse(
+        [
+          { correctness: 9, completeness: 9, conciseness: 9 },
+          { correctness: 5, completeness: 5, conciseness: 5 },
+        ],
+        0,
+        "Candidate 0 is clearly better.",
+      ),
+    );
     const { hooks } = createJudgeTool({
       enabled: true,
-      model: "m",
+      model: "test-provider/m",
       rubric: "r",
       judge_auto: true,
-      ctx: mockCtx(
-        mockJsonResponse(
-          [
-            { correctness: 9, completeness: 9, conciseness: 9 },
-            { correctness: 5, completeness: 5, conciseness: 5 },
-          ],
-          0,
-          "Candidate 0 is clearly better.",
-        ),
-      ),
+      ctx,
     });
-    const transform = hooks["experimental.chat.messages.transform"];
+    const transform = hooks.context;
     expect(transform).toBeTypeOf("function");
-    if (!transform) throw new Error("expected transform");
+    if (!transform) throw new Error("expected context hook");
 
-    const data = {
-      messages: [
-        { role: "user", content: "do something" },
-        {
-          role: "assistant",
-          content: `some result\n<!-- EXTRA_JUDGE_CANDIDATES: ${JSON.stringify(["first output", "second output"])} -->`,
-        },
-      ],
-    };
-    await transform(undefined, data);
+    const event = verdictContext([
+      makeMessage("user", "do something"),
+      makeMessage(
+        "assistant",
+        `some result\n<!-- EXTRA_JUDGE_CANDIDATES: ${JSON.stringify(["first output", "second output"])} -->`,
+      ),
+    ]);
+    await transform(event);
 
-    // The hook appends a verdict message — count should now be 3.
-    expect(data.messages.length).toBe(3);
-    const last = data.messages[data.messages.length - 1];
-    expect(last.role).toBe("assistant");
-    expect(last.content).toContain("Judge Verdict");
-    expect(last.content).toContain("Winner: Candidate #0");
-    expect(last.content).toContain("Reasoning: Candidate 0 is clearly better.");
+    expect(event.system).toHaveLength(1);
+    expect(event.messages).toHaveLength(3);
+    const appended = event.messages.at(-1);
+    expect(appended?.role).toBe("assistant");
+    const verdict = appended?.content[0]?.text ?? "";
+    expect(verdict).toContain("Judge Verdict");
+    expect(verdict).toContain("Winner: Candidate #0");
+    expect(verdict).toContain("Reasoning: Candidate 0 is clearly better.");
+    expect(fake.generateCalls).toHaveLength(1);
   });
 
   it("hook is a no-op when no candidate marker is present in any message", async () => {
+    const { fake, ctx } = mockCtxWithCalls(
+      mockJsonResponse(
+        [
+          { correctness: 9, completeness: 9, conciseness: 9 },
+          { correctness: 5, completeness: 5, conciseness: 5 },
+        ],
+        0,
+        "ignored",
+      ),
+    );
     const { hooks } = createJudgeTool({
       enabled: true,
-      model: "m",
+      model: "test-provider/m",
       rubric: "r",
       judge_auto: true,
-      ctx: mockCtx(
-        mockJsonResponse(
-          [
-            { correctness: 9, completeness: 9, conciseness: 9 },
-            { correctness: 5, completeness: 5, conciseness: 5 },
-          ],
-          0,
-          "ignored",
-        ),
-      ),
+      ctx,
     });
-    const transform = hooks["experimental.chat.messages.transform"];
-    if (!transform) throw new Error("expected transform");
-    const data = {
-      messages: [
-        { role: "user", content: "just a question, no marker here" },
-        { role: "assistant", content: "and no marker in the assistant message either" },
-      ],
-    };
-    await transform(undefined, data);
-    // No verdict added; messages unchanged.
-    expect(data.messages.length).toBe(2);
+    const transform = hooks.context;
+    if (!transform) throw new Error("expected context hook");
+    const event = verdictContext([
+      makeMessage("user", "just a question, no marker here"),
+      makeMessage("assistant", "and no marker in the assistant message either"),
+    ]);
+    await transform(event);
+    expect(event.system.length).toBe(1);
+    expect(fake.generateCalls).toHaveLength(0);
   });
 
-  it("hook swallows LLM call failures silently (no throw, no message push)", async () => {
+  it("hook swallows LLM call failures silently (no throw, no verdict part)", async () => {
     let called = 0;
-    const failingCtx: NonNullable<JudgeConfig["ctx"]> = {
-      client: {
-        session: {
-          message: async () => {
-            called++;
-            throw new Error("synthetic LLM failure");
-          },
-        },
+    const fake = createFakeV2Context({
+      generate: () => {
+        called++;
+        throw new Error("synthetic LLM failure");
       },
-    };
+    });
     const { hooks } = createJudgeTool({
       enabled: true,
-      model: "m",
+      model: "test-provider/m",
       rubric: "r",
       judge_auto: true,
-      ctx: failingCtx,
+      ctx: fake.ctx,
     });
-    const transform = hooks["experimental.chat.messages.transform"];
-    if (!transform) throw new Error("expected transform");
-    const data = {
-      messages: [
-        {
-          role: "assistant",
-          content: `<!-- EXTRA_JUDGE_CANDIDATES: ${JSON.stringify(["x", "y"])} -->`,
-        },
-      ],
-    };
+    const transform = hooks.context;
+    if (!transform) throw new Error("expected context hook");
+    const event = verdictContext([
+      makeMessage(
+        "assistant",
+        `<!-- EXTRA_JUDGE_CANDIDATES: ${JSON.stringify(["x", "y"])} -->`,
+      ),
+    ]);
     // Should NOT throw — the auto-hook is best-effort.
-    await transform(undefined, data);
+    await transform(event);
     expect(called).toBe(1);
-    expect(data.messages.length).toBe(1); // no verdict added on failure
+    expect(event.system.length).toBe(1);
   });
 });
 
@@ -1006,7 +1046,7 @@ describe("callJudgeStream chunk emission order", () => {
     await callJudgeStream(
       ["first", "second"],
       "r",
-      "test-model",
+      "test-provider/test-model",
       mockCtx(
         mockJsonResponse(
           [

@@ -92,12 +92,13 @@ export function createCheckpointTool(config: CheckpointFactoryConfig): Checkpoin
   };
 
   const tool: CheckpointTool = {
+    name: "extra_checkpoint",
     description: `Checkpoint — session snapshot and resumability.
 Status: ${config.enabled ? "enabled" : "disabled"}.
 Actions: list (show checkpointed sessions), restore (reconstruct messages), delete (remove checkpoint).
 Auto-restore: inject <!-- EXTRA_RESTORE: <sessionID> --> in a message to auto-load checkpoint.`,
 
-    parameters: {
+    input: {
       type: "object",
       properties: {
         action: {
@@ -112,6 +113,11 @@ Auto-restore: inject <!-- EXTRA_RESTORE: <sessionID> --> in a message to auto-lo
     },
 
     execute: async (args?: { action: string; sessionID?: string }) => {
+      return { content: JSON.stringify(await executeCheckpoint(args)) };
+    },
+  };
+
+  async function executeCheckpoint(args: { action: string; sessionID?: string } | undefined) {
       if (!config.enabled) {
         return { ok: true, skipped: true, reason: "feature disabled" };
       }
@@ -148,17 +154,16 @@ Auto-restore: inject <!-- EXTRA_RESTORE: <sessionID> --> in a message to auto-lo
         default:
           return { ok: false, error: `unknown action: ${action}` };
       }
-    },
-  };
+  }
 
   // ---- hooks ----
 
   const hooks: CheckpointHooks = {};
 
   if (config.enabled) {
-    hooks["tool.execute.after"] = createToolExecuteAfterHook(state);
+    hooks["execute.after"] = createToolExecuteAfterHook(state);
 
-    hooks["experimental.chat.messages.transform"] = createAutoRestoreHook(
+    hooks.context = createAutoRestoreHook(
       dir,
       maxFileSize,
       maxRestoredMessages,

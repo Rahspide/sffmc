@@ -2,40 +2,34 @@
 // @sffmc/extra — Judge LLM call (sync + streaming)
 // LLM invocation extracted from judge.ts (M-3 Wave 3).
 // Owns callJudge (private) + callJudgeStream (public).
+//
+// v2: the stateless `experimental.generate.text` endpoint replaces
+// `client.session.message`. The API exposes no temperature field, so the
+// previous 0.2 setting is dropped knowingly.
 
-import type { RichPluginContext } from "@sffmc/utilities";
-import * as v from "valibot";
+import { generateText } from "./llm.ts";
 import { buildJudgePrompt } from "./judge-prompt.ts";
 import { parseJudgeResponse } from "./judge-parse.ts";
-import type { JudgeResponse, JudgeResult, JudgeStreamChunk } from "./judge-types.ts";
+import type {
+  JudgeResponse,
+  JudgeResult,
+  JudgeStreamChunk,
+} from "./judge-types.ts";
+import type { MemoryContext } from "./checkpoint/types.ts";
 
 export async function callJudge(
   candidates: string[],
   rubric: string,
   model: string,
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
 ): Promise<{ response: JudgeResponse; latencyMs: number }> {
-  const session = ctx.client?.session;
-  if (!session?.message) {
-    throw new Error("ctx.client.session.message() not available");
-  }
-
   const { system, user } = buildJudgePrompt(candidates, rubric);
 
   const start = performance.now();
 
-  const response = await session.message({
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
-    model,
-    temperature: 0.2,
-  });
+  const text = await generateText(ctx, system, user, model);
 
   const latencyMs = Math.round(performance.now() - start);
-
-  const text = extractJudgeSessionText(response);
 
   const parsed = parseJudgeResponse(text, candidates.length);
   if (!parsed) {
@@ -43,22 +37,6 @@ export async function callJudge(
   }
 
   return { response: parsed, latencyMs };
-}
-
-/** Extract the plain-text content from a session.message() response.
- *  Filters out non-text parts (e.g. tool_use blocks), joins the text
- *  parts with newlines. Kept private — same shape as dream.ts's
- *  `extractResponseText`, but the two streams don't share a type. */
-function extractJudgeSessionText(response: {
-  content: Array<{ type: string; text?: unknown }>;
-}): string {
-  return response.content
-    .filter(
-      (p): p is { type: "text"; text: string } =>
-        p.type === "text" && v.is(v.string(), p.text),
-    )
-    .map((p) => p.text)
-    .join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -69,7 +47,7 @@ export async function callJudgeStream(
   candidates: string[],
   rubric: string,
   model: string,
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
   onChunk: (chunk: JudgeStreamChunk) => void,
 ): Promise<JudgeResult> {
   try {

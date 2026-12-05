@@ -12,10 +12,13 @@ import { readHeader } from "./header";
 import { readToolCallsShim } from "./reader";
 import {
   CheckpointTooLargeError,
+  CheckpointResultEnvelopeSchema,
   JSONValueSchema,
+  type CheckpointResultEnvelope,
   type JSONValue,
   type RestoreActionResult,
   type ToolCall,
+  type ToolPayload,
 } from "./types";
 
 /** Marker embedded in a user message to trigger auto-restore.
@@ -23,16 +26,44 @@ import {
 export const RESTORE_MARKER = /<!--\s*EXTRA_RESTORE:\s*(\S+)\s*-->/;
 
 /** Reconstruct the chat messages that represent a sequence of tool
- *  calls. One assistant message per tool call. */
+ *  calls. One assistant message per tool call.
+ *
+ *  v2 checkpoint files store a status-bearing envelope
+ *  (`{ status, output|content|metadata }` / `{ status:"error", error }`);
+ *  legacy files store the bare result. Both render through the same
+ *  `formatToolCallResult` so old checkpoints stay restorable. */
 export function reconstructMessages(
   calls: ToolCall[],
 ): Array<{ role: "assistant"; content: string }> {
   return calls.map(
     (tc) => ({
       role: "assistant" as const,
-      content: `Tool ${tc.tool}(${JSON.stringify(tc.args)}) → ${JSON.stringify(tc.result)}`,
+      content: `Tool ${tc.tool}(${JSON.stringify(tc.args)}) → ${formatToolCallResult(tc.result)}`,
     }),
   );
+}
+
+function formatToolCallResult(result: ToolPayload): string {
+  const parsed = v.safeParse(CheckpointResultEnvelopeSchema, result);
+  if (parsed.success) return formatEnvelope(parsed.output);
+  return stableStringify(result);
+}
+
+function formatEnvelope(envelope: CheckpointResultEnvelope): string {
+  if (envelope.status === "error") {
+    return `error: ${stableStringify(envelope.error)}`;
+  }
+  const parts: string[] = [];
+  if (envelope.output !== undefined) parts.push(stableStringify(envelope.output));
+  if (envelope.content !== undefined) parts.push(stableStringify(envelope.content));
+  if (envelope.metadata !== undefined) parts.push(stableStringify(envelope.metadata));
+  return parts.length > 0 ? parts.join(" ") : "null";
+}
+
+/** `JSON.stringify` returns `undefined` for undefined/function values; map
+ *  that to `"null"` so the line stays valid JSON. */
+function stableStringify(value: ToolPayload): string {
+  return JSON.stringify(value) ?? "null";
 }
 
 /** Execute the "restore" action — pure logic, no side effects beyond disk I/O. */

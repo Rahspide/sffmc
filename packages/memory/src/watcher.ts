@@ -75,7 +75,7 @@ export function startWatcher(
     remove(db, relPath);
   });
 
-  return { stop: () => watcher.close() };
+  return { stop: async () => { await watcher.close() } };
 }
 
 function determineSection(filePath: string, rootDir: string): string {

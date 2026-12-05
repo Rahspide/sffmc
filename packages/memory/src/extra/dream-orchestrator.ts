@@ -8,7 +8,7 @@
 // modules expose pure primitives; this wires them together.
 
 import { Database } from "bun:sqlite";
-import { createLogger, defaultFsOps, HOOK_TOOL_EXECUTE_AFTER, unixNow, type FsOps } from "@sffmc/utilities";
+import { createLogger, defaultFsOps, unixNow, type FsOps } from "@sffmc/utilities";
 import * as v from "valibot";
 import { archiveEntry, openDB } from "./dream-db.ts";
 import {
@@ -34,7 +34,10 @@ import {
   type DreamResult,
   type DreamTool,
 } from "./dream-types.ts";
-import type { JSONValue } from "./checkpoint/types.ts";
+import type {
+  MemoryContext,
+  ToolAfterEvent,
+} from "./checkpoint/types.ts";
 
 const log = createLogger("extra-dream");
 
@@ -131,7 +134,7 @@ export function snapshotActiveDreamState(): DreamInstanceState | null {
 export async function runDream(
   db: Database,
   dryRun: boolean,
-  ctx?: import("@sffmc/utilities").RichPluginContext,
+  ctx?: MemoryContext,
   summaryModel?: string,
   dedupThreshold: number = DREAM_DEDUP_THRESHOLD,
   clusterThreshold: number = DREAM_CLUSTER_THRESHOLD,
@@ -311,7 +314,33 @@ export function createDreamTool(config: DreamConfig) {
   // ── Cron schedule ───────────────────────────────────────────────
   setupDreamCron(state, config, executeDream);
 
-  return { tool, hooks };
+  /** Stop the cron timer, wait for any in-flight dream run, and close the
+   *  per-instance DB. Idempotent. */
+  async function cleanup(): Promise<void> {
+    if (state.cronTimer) {
+      clearInterval(state.cronTimer);
+      state.cronTimer = null;
+    }
+    if (_activeDreamState === state) _activeDreamState = null;
+    const pending = state.dreamLock;
+    if (pending) {
+      try {
+        await pending;
+      } catch {
+        // The run already reported its own errors; cleanup must not throw.
+      }
+    }
+    if (db) {
+      try {
+        db.close();
+      } catch (err) {
+        log.warn("dream: db close failed:", err);
+      }
+      db = null;
+    }
+  }
+
+  return { tool, hooks, cleanup };
 }
 
 /** Resolve the factory-level config defaults so the resolved values are
@@ -379,11 +408,12 @@ function buildDreamToolDefinition(
   executeDream: (dryRun?: boolean) => Promise<DreamResult>,
 ): DreamTool {
   return {
+    name: "extra_dream",
     description: `Dream — background memory cleaning.
 Triggers: count>${config.threshold} OR ${config.intervalHours}h cron OR manual.
 Actions: dedup (Jaccard > ${DREAM_DEDUP_THRESHOLD}), stale removal (>${STALE_DAYS}d), cluster summarization (5+ similar).`,
 
-    parameters: {
+    input: {
       type: "object",
       properties: {
         dry_run: { type: "boolean" },
@@ -391,7 +421,7 @@ Actions: dedup (Jaccard > ${DREAM_DEDUP_THRESHOLD}), stale removal (>${STALE_DAY
     },
 
     execute: async (params?: { dry_run?: boolean }) => {
-      return executeDream(params?.dry_run ?? false);
+      return { content: JSON.stringify(await executeDream(params?.dry_run ?? false)) };
     },
   };
 }
@@ -406,7 +436,7 @@ function buildDreamHooks(
   executeDream: (dryRun?: boolean) => Promise<DreamResult>,
 ): DreamHooks {
   return {
-    [HOOK_TOOL_EXECUTE_AFTER]: async (_toolCtx: JSONValue, _result: JSONValue) => {
+    "execute.after": async (_event: ToolAfterEvent) => {
       if (!config.enabled) return;
       try {
         const count = countMemoryRows(getDB);

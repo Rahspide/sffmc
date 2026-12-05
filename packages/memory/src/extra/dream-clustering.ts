@@ -5,7 +5,7 @@
 // (that lives in dream-llm.ts).
 
 import { Database } from "bun:sqlite";
-import type { RichPluginContext } from "@sffmc/utilities";
+import type { MemoryContext } from "./checkpoint/types.ts";
 import { jaccardSets } from "./dream-dedup.ts";
 import { concatenateSummary } from "./dream-db.ts";
 import {
@@ -92,7 +92,7 @@ export async function processDreamClusters(opts: {
   clusters: MemoryRow[][];
   db: Database;
   dryRun: boolean;
-  ctx: RichPluginContext | undefined;
+  ctx: MemoryContext | undefined;
   summaryModel: string | undefined;
   snippetLength: number;
   llmSnippetLength: number;
@@ -115,7 +115,7 @@ async function processSingleCluster(opts: {
   cluster: MemoryRow[];
   db: Database;
   dryRun: boolean;
-  ctx: RichPluginContext | undefined;
+  ctx: MemoryContext | undefined;
   summaryModel: string | undefined;
   snippetLength: number;
   llmSnippetLength: number;
@@ -152,7 +152,7 @@ async function processSingleCluster(opts: {
  *  (with `"Cluster: <name>\n\n"` prefix when LLM was used). */
 async function summarizeClusterContent(opts: {
   cluster: MemoryRow[];
-  ctx: RichPluginContext | undefined;
+  ctx: MemoryContext | undefined;
   summaryModel: string | undefined;
   snippetLength: number;
   llmSnippetLength: number;

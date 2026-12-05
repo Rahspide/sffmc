@@ -14,16 +14,48 @@ import {
   DREAM_SNIPPET_LENGTH,
   DREAM_LLM_SNIPPET_LENGTH,
   MAX_OVERFLOW,
-  type RichPluginContext,
   type MemoryRow,
 } from "../src/extra/dream.ts";
 import { mkdirSync, existsSync, readFileSync, unlinkSync, rmSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { createFakeV2Context, decodeToolResult } from "./_fake-v2-ctx.ts";
+import type { DreamResult } from "../src/extra/dream-types.ts";
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
+
+type DreamCtx = NonNullable<Parameters<typeof nameClusterViaLLM>[1]>;
+type LegacyMessages = Array<{ role: string; content: string }>;
+type LegacyHandler = (params: { messages: LegacyMessages }) => Promise<{
+  content: Array<{ type: string; text: string }>;
+}>;
+
+/** Wrap a legacy message-handler fixture in the native generate.text ctx. */
+function llmCtx(handler: LegacyHandler): DreamCtx {
+  return createFakeV2Context({
+    generate: async (input) => {
+      const response = await handler({
+        messages: [
+          { role: "system", content: input.prompt },
+          { role: "user", content: input.prompt },
+        ],
+      });
+      return response.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+    },
+  }).ctx;
+}
+
+async function runDreamTool(
+  tool: { execute: (input?: { dry_run?: boolean }) => Promise<{ content: string }> },
+  input?: { dry_run?: boolean },
+): Promise<DreamResult> {
+  return decodeToolResult<DreamResult>(await tool.execute(input));
+}
 
 const TEST_DIR = resolve(tmpdir(), `sffmc-dream-test-${Date.now()}`);
 const TEST_DB_PATH = resolve(TEST_DIR, "memory/index.sqlite");
@@ -132,7 +164,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.skipped).toBeUndefined();
     expect(result.scanned).toBe(200);
@@ -179,7 +211,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.deduped).toBe(4);
     expect(result.ok).toBe(true);
 
@@ -229,7 +261,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.archived).toBe(3);
 
     const db2 = openTestDB();
@@ -278,7 +310,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     // No dedup expected (all Jaccard < 0.9). All 6 should cluster and summarize.
     expect(result.scanned).toBe(6);
     expect(result.deduped).toBe(0);
@@ -303,17 +335,26 @@ describe("Dream", () => {
     expect(countRows(db)).toBe(100);
     db.close();
 
-    const { hooks } = createDreamTool({
+    const factory = createDreamTool({
       enabled: true,
       threshold: 50, // 100 > 50 → should trigger
       intervalHours: 0,
       storagePath: TEST_DB_PATH,
     });
+    const { hooks } = factory;
 
-    expect(hooks["tool.execute.after"]).toBeDefined();
+    expect(hooks["execute.after"]).toBeDefined();
 
     // Simulate a tool execution — this should trigger the dream
-    await hooks["tool.execute.after"]!({ tool: "test_tool" }, { ok: true });
+    await hooks["execute.after"]!({
+      tool: "test_tool",
+      sessionID: "dream-session",
+      id: "call-1",
+      input: {},
+      status: "completed",
+      result: { content: "ok" },
+    });
+    await factory.cleanup();
 
     // The auto-trigger is fire-and-forget, so we need to wait.
     // Poll for the result: count should eventually drop.
@@ -340,7 +381,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute({ dry_run: true });
+    const result = await runDreamTool(tool, { dry_run: true });
     expect(result.ok).toBe(true);
     expect(result.dry_run).toBe(true);
     expect(result.scanned).toBe(50);
@@ -365,8 +406,8 @@ describe("Dream", () => {
     });
 
     // Fire two calls without awaiting the first
-    const promise1 = tool.execute();
-    const promise2 = tool.execute();
+    const promise1 = runDreamTool(tool);
+    const promise2 = runDreamTool(tool);
 
     const [r1, r2] = await Promise.all([promise1, promise2]);
 
@@ -399,7 +440,7 @@ describe("Dream", () => {
     // the rest observe the lock and return { skipped: true,
     // reason: "dream already in progress" }.
     const N = 10;
-    const promises = Array.from({ length: N }, () => tool.execute());
+    const promises = Array.from({ length: N }, () => runDreamTool(tool));
     const results = await Promise.all(promises);
 
     // Exactly one succeeded; the rest skipped.
@@ -419,7 +460,7 @@ describe("Dream", () => {
 
     // A follow-up call after the burst must succeed normally (the
     // singleton state was correctly reset).
-    const followUp = await tool.execute();
+    const followUp = await runDreamTool(tool);
     expect(followUp.skipped).toBeUndefined();
     expect(followUp.ok).toBe(true);
     expect(isDreamLocked()).toBe(false);
@@ -434,7 +475,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.skipped).toBe(true);
     expect(result.reason).toBe("feature disabled");
     expect(result.scanned).toBe(0);
@@ -466,19 +507,13 @@ describe("Dream", () => {
 
     const cannedName = "API auth patterns";
     const cannedSummary = "LLM-summarized: authentication entries covering JWT, OAuth2, and MFA patterns.";
-    const mockCtx: RichPluginContext = {
-      client: {
-        session: {
-          message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+    const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
             const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
             if (sysMsg.includes("topic-namer")) {
               return { content: [{ type: "text", text: cannedName }] };
             }
             return { content: [{ type: "text", text: cannedSummary }] };
-          },
-        },
-      },
-    };
+          });
 
     const { tool } = createDreamTool({
       enabled: true,
@@ -488,7 +523,7 @@ describe("Dream", () => {
       ctx: mockCtx,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.summarized).toBe(6);
 
@@ -539,7 +574,7 @@ describe("Dream", () => {
       // ctx intentionally omitted
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.summarized).toBe(6);
 
@@ -579,15 +614,9 @@ describe("Dream", () => {
     }
     db.close();
 
-    const throwingCtx: RichPluginContext = {
-      client: {
-        session: {
-          message: async () => {
+    const throwingCtx: DreamCtx = llmCtx(async () => {
             throw new Error("LLM unavailable");
-          },
-        },
-      },
-    };
+          });
 
     const { tool } = createDreamTool({
       enabled: true,
@@ -597,7 +626,7 @@ describe("Dream", () => {
       ctx: throwingCtx,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true); // dream still succeeds, just with fallback
     expect(result.summarized).toBe(6);
     // Errors should be recorded for both naming and summarization failures
@@ -621,16 +650,10 @@ describe("Dream", () => {
   // ── Test 12: nameClusterViaLLM — direct unit test ───────────────────
   it("nameClusterViaLLM: returns cluster name from LLM (no 'Cluster:' prefix in raw output)", async () => {
     const cannedName = "React state management pitfalls";
-    const mockCtx: RichPluginContext = {
-      client: {
-        session: {
-          message: async () => ({
+    const mockCtx: DreamCtx = llmCtx(async () => ({
             content: [{ type: "text", text: cannedName }],
             usage: { totalTokens: 10 },
-          }),
-        },
-      },
-    };
+          }));
 
     const cluster: MemoryRow[] = [
       {
@@ -653,7 +676,7 @@ describe("Dream", () => {
       },
     ];
 
-    const name = await nameClusterViaLLM(cluster, mockCtx, "test-model");
+    const name = await nameClusterViaLLM(cluster, mockCtx, "test-provider/test-model");
     expect(name).toBe(cannedName);
     // Raw output from the function must NOT include "Cluster:" prefix
     expect(name).not.toContain("Cluster:");
@@ -682,19 +705,13 @@ describe("Dream", () => {
     }
     db.close();
 
-    const mockCtx: RichPluginContext = {
-      client: {
-        session: {
-          message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+    const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
             const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
             if (sysMsg.includes("topic-namer")) {
               return { content: [{ type: "text", text: "API auth patterns" }] };
             }
             return { content: [{ type: "text", text: "LLM summary of auth entries." }] };
-          },
-        },
-      },
-    };
+          });
 
     const { tool } = createDreamTool({
       enabled: true,
@@ -704,7 +721,7 @@ describe("Dream", () => {
       ctx: mockCtx,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.summarized).toBe(6);
 
@@ -753,7 +770,7 @@ describe("Dream", () => {
     // Must not throw on empty content. Single entry → no dedup, no cluster
     // (1 < 5 threshold). Stale-removal query uses last_accessed (not
     // content) so it can't trigger jaccard either.
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.scanned).toBe(1);
     expect(result.deduped).toBe(0);
@@ -797,7 +814,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.archived).toBe(1);
 
@@ -853,7 +870,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     // Catch block path: ok=false because errors.length > 0 after push.
     expect(result.ok).toBe(false);
     expect(result.errors.length).toBeGreaterThanOrEqual(1);
@@ -991,7 +1008,7 @@ describe("Dream", () => {
       storagePath: TEST_DB_PATH,
     });
 
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     expect(result.ok).toBe(true);
     expect(result.errors).toEqual([]);
     expect(result.scanned).toBe(50);
@@ -1037,7 +1054,7 @@ describe("Dream", () => {
     });
 
     const start = performance.now();
-    const result = await tool.execute();
+    const result = await runDreamTool(tool);
     const elapsed = performance.now() - start;
 
     expect(result.ok).toBe(true);
@@ -1104,7 +1121,7 @@ describe("Dream", () => {
         intervalHours: 0,
         storagePath: TEST_DB_PATH,
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.archived).toBe(1);
 
@@ -1141,7 +1158,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
         archivePath: "", // empty → default
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.archived).toBe(1);
       expect(existsSync(DEFAULT_ARCHIVE_PATH)).toBe(true);
 
@@ -1171,7 +1188,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
         archivePath: customPath,
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.archived).toBe(1);
 
@@ -1327,7 +1344,7 @@ describe("Dream", () => {
         intervalHours: 0,
         storagePath: TEST_DB_PATH,
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.summarized).toBe(6);
 
@@ -1395,7 +1412,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
         snippetLength: 50, // override
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.summarized).toBe(6);
 
       const db2 = openTestDB();
@@ -1467,10 +1484,7 @@ describe("Dream", () => {
 
       // Capture the user message sent to summarizeViaLLM (skip nameClusterViaLLM).
       let capturedUserMsg = "";
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+      const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
               const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
               const userMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
               if (sysMsg.includes("memory summarizer")) {
@@ -1479,10 +1493,7 @@ describe("Dream", () => {
               }
               // topic-namer — return canned name, no need to inspect
               return { content: [{ type: "text", text: "captured topic" }] };
-            },
-          },
-        },
-      };
+            });
 
       const { tool } = createDreamTool({
         enabled: true,
@@ -1492,7 +1503,7 @@ describe("Dream", () => {
         ctx: mockCtx,
         llmSnippetLength: 400, // override
       });
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.summarized).toBe(6);
 
@@ -1542,21 +1553,15 @@ describe("Dream", () => {
       ];
 
       let capturedUserMsg = "";
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+      const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
               capturedUserMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
               return { content: [{ type: "text", text: "captured topic" }] };
-            },
-          },
-        },
-      };
+            });
 
       const name = await nameClusterViaLLM(
         cluster,
         mockCtx,
-        "test-model",
+        "test-provider/test-model",
         30, // snippetLength override
       );
       expect(name).toBe("captured topic");
@@ -1594,18 +1599,12 @@ describe("Dream", () => {
       ];
 
       let capturedUserMsg = "";
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+      const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
               capturedUserMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
               return { content: [{ type: "text", text: "topic" }] };
-            },
-          },
-        },
-      };
+            });
 
-      await nameClusterViaLLM(cluster, mockCtx, "test-model"); // no override → 100
+      await nameClusterViaLLM(cluster, mockCtx, "test-provider/test-model"); // no override → 100
 
       const entryLines = capturedUserMsg
         .split("\n\n")
@@ -1662,7 +1661,7 @@ describe("Dream", () => {
           storagePath: TEST_DB_PATH,
           snippetLength: 5, // below recommended min
         });
-        const result = await tool.execute();
+        const result = await runDreamTool(tool);
         expect(result.ok).toBe(true);
         expect(result.summarized).toBe(6);
 
@@ -1721,7 +1720,7 @@ describe("Dream", () => {
           storagePath: TEST_DB_PATH,
           snippetLength: 5000, // above recommended max
         });
-        const result = await tool.execute();
+        const result = await runDreamTool(tool);
         expect(result.ok).toBe(true);
         expect(result.summarized).toBe(6);
 
@@ -1779,20 +1778,14 @@ describe("Dream", () => {
         db.close();
 
         let capturedUserMsg = "";
-        const mockCtx: RichPluginContext = {
-          client: {
-            session: {
-              message: async (params: { messages: Array<{ role: string; content: string }> }) => {
+        const mockCtx: DreamCtx = llmCtx(async (params: { messages: Array<{ role: string; content: string }> }) => {
                 const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
                 if (sysMsg.includes("memory summarizer")) {
                   capturedUserMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
                   return { content: [{ type: "text", text: "captured" }] };
                 }
                 return { content: [{ type: "text", text: "topic" }] };
-              },
-            },
-          },
-        };
+              });
 
         const { tool } = createDreamTool({
           enabled: true,
@@ -1802,7 +1795,7 @@ describe("Dream", () => {
           ctx: mockCtx,
           llmSnippetLength: 10_000, // above recommended max
         });
-        const result = await tool.execute();
+        const result = await runDreamTool(tool);
         expect(result.ok).toBe(true);
         expect(result.summarized).toBe(6);
 
@@ -1844,7 +1837,7 @@ describe("Dream", () => {
         maxEntries: 5, // 10 > 5 → must skip
       });
 
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.scanned).toBe(10);
       // All three counters must be 0 — no work was done.
@@ -1873,7 +1866,7 @@ describe("Dream", () => {
         maxEntries: 5,
       });
 
-      const result = await tool.execute({ dry_run: true });
+      const result = await runDreamTool(tool, { dry_run: true });
       expect(result.ok).toBe(true);
       expect(result.dry_run).toBe(true);
       expect(result.scanned).toBe(10);
@@ -1911,7 +1904,7 @@ describe("Dream", () => {
         storagePath: TEST_DB_PATH,
       });
 
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       // All 6 source entries must be folded into 1 summary row.
       expect(result.summarized).toBe(6);
@@ -1986,6 +1979,37 @@ describe("Dream", () => {
   // summary → concatenateSummary) on empty LLM output.
 
   describe("nameClusterViaLLM prompt structure", () => {
+    it("routes through experimental.generate.text with provider/model and a combined prompt", async () => {
+      const fake = createFakeV2Context({ generate: () => "Native topic" });
+      const cluster: MemoryRow[] = [
+        {
+          id: 1,
+          source_path: "src/a.ts",
+          section: null,
+          content: "native generate routing",
+          importance_score: 0.5,
+          last_accessed: null,
+          created_at: 1000,
+        },
+        {
+          id: 2,
+          source_path: "src/b.ts",
+          section: null,
+          content: "second entry",
+          importance_score: 0.5,
+          last_accessed: null,
+          created_at: 1001,
+        },
+      ];
+
+      const name = await nameClusterViaLLM(cluster, fake.ctx, "acme/dream-large");
+      expect(name).toBe("Native topic");
+      expect(fake.generateCalls).toHaveLength(1);
+      expect(fake.generateCalls[0].model).toEqual({ providerID: "acme", id: "dream-large" });
+      expect(fake.generateCalls[0].prompt).toContain("topic-namer");
+      expect(fake.generateCalls[0].prompt).toContain("native generate routing");
+    });
+
     it("system message contains the 'topic-namer' role marker", async () => {
       // Pin the extracted buildNameClusterPrompt's system string. If the
       // refactor accidentally rewrites the prompt (e.g. swapping 'topic'
@@ -1993,16 +2017,10 @@ describe("Dream", () => {
       // the function-level test would not catch it — but THIS test
       // fails fast on the captured message.
       let capturedSysMsg = "";
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params) => {
+      const mockCtx: DreamCtx = llmCtx(async (params) => {
               capturedSysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
               return { content: [{ type: "text", text: "topic-name" }] };
-            },
-          },
-        },
-      };
+            });
 
       const cluster: MemoryRow[] = [
         {
@@ -2034,7 +2052,7 @@ describe("Dream", () => {
         },
       ];
 
-      await nameClusterViaLLM(cluster, mockCtx, "test-model");
+      await nameClusterViaLLM(cluster, mockCtx, "test-provider/test-model");
       expect(capturedSysMsg).toContain("topic-namer");
       expect(capturedSysMsg).toContain("3-5 word phrase");
     });
@@ -2045,16 +2063,10 @@ describe("Dream", () => {
       // the LLM prompt — silently dropping "related" would degrade naming
       // quality without any other test catching it.
       let capturedUserMsg = "";
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params) => {
+      const mockCtx: DreamCtx = llmCtx(async (params) => {
               capturedUserMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
               return { content: [{ type: "text", text: "x" }] };
-            },
-          },
-        },
-      };
+            });
 
       const cluster: MemoryRow[] = Array.from({ length: 5 }, (_, i) => ({
         id: i + 1,
@@ -2066,10 +2078,10 @@ describe("Dream", () => {
         created_at: 1000 + i,
       }));
 
-      await nameClusterViaLLM(cluster, mockCtx, "test-model");
-      // Header must be present, BEFORE any entry separator ('\n\n').
-      const header = capturedUserMsg.split("\n\n")[0];
-      expect(header).toBe("Name the topic of these 5 related memory entries:");
+      await nameClusterViaLLM(cluster, mockCtx, "test-provider/test-model");
+      // Header must be present before the entry list. The stateless API
+      // receives system+user joined, so match the header inside the prompt.
+      expect(capturedUserMsg).toContain("Name the topic of these 5 related memory entries:");
     });
 
     it("extractResponseText fallback: empty LLM output → returns 'untitled cluster'", async () => {
@@ -2078,15 +2090,9 @@ describe("Dream", () => {
       // empty, the function must return "untitled cluster" (NOT throw,
       // NOT return empty string). This is the contract that prevents the
       // cluster row from being labeled with an empty cluster_name field.
-      const emptyCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async () => ({
+      const emptyCtx: DreamCtx = llmCtx(async () => ({
               content: [{ type: "text", text: "" }], // empty text → extractResponseText → ""
-            }),
-          },
-        },
-      };
+            }));
 
       const cluster: MemoryRow[] = [
         {
@@ -2100,7 +2106,7 @@ describe("Dream", () => {
         },
       ];
 
-      const result = await nameClusterViaLLM(cluster, emptyCtx, "test-model");
+      const result = await nameClusterViaLLM(cluster, emptyCtx, "test-provider/test-model");
       expect(result).toBe("untitled cluster");
     });
   });
@@ -2127,10 +2133,7 @@ describe("Dream", () => {
       let capturedSysMsg = "";
       let capturedUserMsg = "";
       let summarizeCallCount = 0;
-      const mockCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params) => {
+      const mockCtx: DreamCtx = llmCtx(async (params) => {
               const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
               const userMsg = params.messages.find((m) => m.role === "user")?.content ?? "";
               if (sysMsg.includes("memory summarizer")) {
@@ -2141,10 +2144,7 @@ describe("Dream", () => {
               }
               // topic-namer — return canned name, no need to inspect
               return { content: [{ type: "text", text: "captured topic" }] };
-            },
-          },
-        },
-      };
+            });
 
       const { tool } = createDreamTool({
         enabled: true,
@@ -2154,7 +2154,7 @@ describe("Dream", () => {
         ctx: mockCtx,
       });
 
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       expect(result.summarized).toBe(6);
       expect(summarizeCallCount).toBe(1);
@@ -2162,9 +2162,8 @@ describe("Dream", () => {
       // System prompt pins.
       expect(capturedSysMsg).toContain("memory summarizer");
       expect(capturedSysMsg).toContain("concise 1-3 sentence");
-      // User header pins — exact first line before '\n\n'.
-      const header = capturedUserMsg.split("\n\n")[0];
-      expect(header).toBe("Summarize these 6 related memory entries:");
+      // User header pins — inside the joined system+user prompt.
+      expect(capturedUserMsg).toContain("Summarize these 6 related memory entries:");
     });
 
     it("summarize LLM empty output → fall back to concatenateSummary (DREAM-SUMMARY marker present)", async () => {
@@ -2183,19 +2182,13 @@ describe("Dream", () => {
       }
       db.close();
 
-      const emptyCtx: RichPluginContext = {
-        client: {
-          session: {
-            message: async (params) => {
+      const emptyCtx: DreamCtx = llmCtx(async (params) => {
               const sysMsg = params.messages.find((m) => m.role === "system")?.content ?? "";
               if (sysMsg.includes("memory summarizer")) {
                 return { content: [{ type: "text", text: "" }] }; // empty → fall back
               }
               return { content: [{ type: "text", text: "topic" }] };
-            },
-          },
-        },
-      };
+            });
 
       const { tool } = createDreamTool({
         enabled: true,
@@ -2205,7 +2198,7 @@ describe("Dream", () => {
         ctx: emptyCtx,
       });
 
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       expect(result.ok).toBe(true);
       const db2 = openTestDB();
       // SAFETY: invariant — see caller justification
@@ -2248,7 +2241,7 @@ describe("Dream", () => {
       });
 
       const start = Date.now();
-      const result = await tool.execute();
+      const result = await runDreamTool(tool);
       const elapsedMs = Date.now() - start;
 
       // Skip result, not quadratic-loop result.

@@ -1,5 +1,6 @@
 import type { MemoryEntry } from "./memory";
 import { isSensitiveSourcePath } from "@sffmc/utilities";
+import * as v from "valibot";
 import { RECON_AGENTS_BUDGET, RECON_TASKTREE_BUDGET } from "./constants.ts";
 import type { JSONValue } from "./extra/checkpoint/types.ts";
 
@@ -83,7 +84,7 @@ function truncate(text: string, maxChars: number): string {
 }
 
 export function tailFromMessages(
-  messages: TailMessage[],
+  messages: ReadonlyArray<{ content: string; role: string }>,
   maxChars: number,
 ): string {
   const lines: string[] = [];
@@ -95,4 +96,49 @@ export function tailFromMessages(
     chars += msg.content.length;
   }
   return truncate(lines.join("\n"), maxChars);
+}
+
+/** One v2 message content part as far as text extraction is concerned.
+ *  Other fields are intentionally ignored; `type`/`text` stay optional so
+ *  non-text parts remain structurally assignable. */
+export interface ContentPart {
+  type?: string;
+  text?: string;
+}
+
+/** v2 message content: a text-part array, with the legacy string form kept
+ *  for library callers and existing tests. */
+export type MessageContent = string | ReadonlyArray<ContentPart>;
+
+/** Read plain text from v2 content while still accepting the legacy string
+ *  form. Non-text parts (images, files, tool blocks) are ignored here. */
+export function messageText(content: MessageContent): string {
+  if (v.is(v.string(), content)) return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (isTextPart(part)) parts.push(part.text);
+  }
+  return parts.join("\n");
+}
+
+/** v2 adapter for `tailFromMessages`: joins the text parts of the newest
+ *  messages before delegating to the string-based helper, so string-message
+ *  callers keep the exact previous behavior. */
+export function tailFromV2Messages(
+  messages: ReadonlyArray<{ role?: string; content: MessageContent }>,
+  maxChars: number,
+): string {
+  const adapted = messages.map((msg) => ({
+    role: msg.role ?? "user",
+    content: messageText(msg.content),
+  }));
+  return tailFromMessages(adapted, maxChars);
+}
+
+/** Narrow a content part to a text part. */
+export function isTextPart(
+  part: ContentPart,
+): part is { type: "text"; text: string } {
+  return part.type === "text" && v.is(v.string(), part.text);
 }
