@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// One reusable native-V2 context fake for the safety tests.
+// One reusable native-v2 context fake for the safety tests.
 //
 // It records every hook registration instead of resolving them through the v1
 // mergeHooks shim, and it runs the real callbacks against mutable native event
@@ -11,7 +11,7 @@
 //
 // The context is a Proxy: any domain the plugin touches but this fake does not
 // model throws, so an accidental v1 `ctx.config` / `ctx.projectRoot` access or
-// an unknown V2 domain fails the test instead of silently yielding undefined.
+// an unknown v2 domain fails the test instead of silently yielding undefined.
 
 import type { SffmcPlugin } from "@sffmc/utilities"
 

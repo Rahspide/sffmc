@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/memory — see ../../LICENSE
 //
-// Tests-only native-V2 context fake. It records hook registrations and
+// Tests-only native-v2 context fake. It records hook registrations and
 // tool transforms instead of going through the v1 mergeHooks shim, and it
 // runs the real callbacks against mutable native event objects. The event
 // hub is deterministic: `emit` resolves after every live subscriber has

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// Cap=1/session regression coverage, migrated to the native V2 hooks.
+// Cap=1/session regression coverage, migrated to the native v2 hooks.
 // The cap is observed through the one-shot session.context instruction:
 // one trigger per session, no second instruction until /max re-arms it.
 

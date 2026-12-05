@@ -225,7 +225,7 @@ describe("filterLines with suppressPatterns", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Native V2 registration + filtering behaviour
+// Native v2 registration + filtering behaviour
 // ---------------------------------------------------------------------------
 
 const configDir = resolve(homedir(), ".config/SFFMC");

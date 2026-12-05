@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// Behavioural contracts for the native V2 rules/permission split.
+// Behavioural contracts for the native v2 rules/permission split.
 //
-// V1 had two independent hooks: tool.execute.before (authoritative deny) and
-// permission.ask (veto a pending request). V2 exposes them as
+// v1 had two independent hooks: tool.execute.before (authoritative deny) and
+// permission.ask (veto a pending request). v2 exposes them as
 // ctx.tool.hook("execute.before") and ctx.permission.hook("evaluate"), where
 // evaluate mutates the permission effect. These tests execute the registered
 // callbacks against real native event shapes.

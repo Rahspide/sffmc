@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/cognition — see ../../LICENSE
 //
-// Contract tests for the V2 plugin entry in `./index.ts`: the default export
+// Contract tests for the v2 plugin entry in `./index.ts`: the default export
 // is a native `Plugin.define` definition whose `setup` registers exactly one
 // `sffmc_health` tool, replays the same transform synchronously, and scans the
 // directory from `ctx.location.directory` (never the tool input or project
@@ -55,7 +55,7 @@ const EXPECTED_INPUT = {
 }
 
 /**
- * Minimal V2 context. Only the two domains `setup` may touch are provided;
+ * Minimal v2 context. Only the two domains `setup` may touch are provided;
  * every other domain throws instead of silently resolving to undefined.
  */
 function fixtureContext(directory: string, callbacks: TransformCallback[]): Context {
@@ -105,7 +105,7 @@ async function registered(): Promise<{ tool: AddedTool; callback: TransformCallb
 }
 
 describe("sffmc.cognition.health plugin contract", () => {
-  test("default export is a native V2 definition with a stable unique id", () => {
+  test("default export is a native v2 definition with a stable unique id", () => {
     expect(plugin.id).toBe("sffmc.cognition.health")
     expect(id).toBe(plugin.id)
     expect(plugin.setup).toBeFunction()

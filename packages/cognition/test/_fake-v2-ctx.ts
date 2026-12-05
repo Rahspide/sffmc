@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/cognition — see ../../LICENSE
 //
-// Tests-only native-V2 context fake shared by the cognition contract tests.
+// Tests-only native-v2 context fake shared by the cognition contract tests.
 // It records hook registrations and tool transforms and runs the real
 // callbacks against plain event objects. Any domain a plugin touches that the
 // fake does not provide throws, so an accidental v1 `ctx.client` access fails

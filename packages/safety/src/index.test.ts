@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// Native V2 contract for the composite entry: default + named `plugin` are the
+// Native v2 contract for the composite entry: default + named `plugin` are the
 // same `Plugin.define` definition, `setup` registers the four features through
 // native hook domains (no v1 hook-key object, no `server`), and the returned
 // cleanup aborts the feature subscriptions.

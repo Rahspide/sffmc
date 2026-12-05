@@ -221,7 +221,7 @@ describe("coordinator", () => {
 
 
 // ---------------------------------------------------------------------------
-// Native V2 registration + behavioural contracts
+// Native v2 registration + behavioural contracts
 // ---------------------------------------------------------------------------
 
 const nativeConfigDir = resolve(homedir(), ".config/SFFMC");

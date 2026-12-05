@@ -130,7 +130,7 @@ describe("buildRecoveryVerdict", () => {
 
 
 // ---------------------------------------------------------------------------
-// Native V2 registration + behavioural contracts
+// Native v2 registration + behavioural contracts
 // ---------------------------------------------------------------------------
 
 async function withWatchdog<T>(

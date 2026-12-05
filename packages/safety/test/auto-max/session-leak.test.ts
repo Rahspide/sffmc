@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// Bug 3b regression coverage, migrated to native V2 events.
+// Bug 3b regression coverage, migrated to native v2 events.
 //
 // The old test inspected state.sessions.size through a test-only inspector.
 // That inspector is gone with the v1 hook object, so the leak fix is covered

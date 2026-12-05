@@ -4,7 +4,7 @@
 // v0.14.1 regression test for Bug 1: watchdog "loaded" log line reported
 // `model=` (empty) instead of the configured fallback model.
 //
-// Native V2 update: the module-level loaded-log singleton is gone. Each
+// Native v2 update: the module-level loaded-log singleton is gone. Each
 // registerWatchdog() call owns its flag, so every registration logs exactly
 // once — tested with two separate registrations from one module instance.
 
