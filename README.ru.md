@@ -205,14 +205,7 @@ SFFMC следует **composite pattern**:
 
 ![Architecture diagram](./docs/assets/architecture.svg)
 
-**Hook-категории** (диспатчатся через `mergeHooks` из `@sffmc/utilities`):
-
-| Категория | Семантика | Ключи |
-|---|---|---|
-| `TRANSFORM` | Цепочка (первый → последний) | `experimental.chat.messages.transform`, `experimental.chat.system.transform`, `experimental.text.complete` |
-| `GATE` | Первый truthy побеждает | `tool.execute.before`, `tool.execute.after`, `permission.ask`, `command.execute.before` |
-| `SIDE_EFFECT` | Все бегут, возврат игнорируется | `config`, `event`, `experimental.session.start`, `experimental.session.end` |
-| `tool` | Последний побеждает + warn | регистрация определений tools |
+**Регистрация хуков (OpenCode v2):** плагин регистрирует хуки внутри `Plugin.define({ id, setup(ctx) })`, на том домене, который владеет операцией — `ctx.session.hook("context", …)`, `ctx.tool.hook("execute.before", …)`, `ctx.event.subscribe()`, `ctx.tool.transform(…)`. Хост разводит регистрации по плагинам и снимает их при выгрузке, поэтому несколько плагинов могут висеть на одной операции без слияния, сортировки и перезаписи колбэков друг друга.
 
 > 📖 **Полный SDK-референс**: [CONTRIBUTING.md →](./CONTRIBUTING.md)
 

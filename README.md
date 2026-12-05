@@ -207,14 +207,7 @@ SFFMC follows a **composite pattern**:
   <img src="docs/assets/architecture.svg" alt="SFFMC plugin architecture" width="760" />
 </p>
 
-**Hook categories** (dispatched by `mergeHooks` from `@sffmc/utilities`):
-
-| Category | Semantics | Hook keys |
-|---|---|---|
-| `TRANSFORM` | Chain (first → last) | `experimental.chat.messages.transform`, `experimental.chat.system.transform`, `experimental.text.complete` |
-| `GATE` | First-truthy-wins | `tool.execute.before`, `tool.execute.after`, `permission.ask`, `command.execute.before` |
-| `SIDE_EFFECT` | All run, return discarded | `config`, `event`, `experimental.session.start`, `experimental.session.end` |
-| `tool` | Later-wins with warn | registered tool definitions |
+**Hook registration (OpenCode v2):** each plugin registers inside `Plugin.define({ id, setup(ctx) })` on the domain that owns the operation — `ctx.session.hook("context", …)`, `ctx.tool.hook("execute.before", …)`, `ctx.event.subscribe()`, `ctx.tool.transform(…)`. The host fans registrations out per plugin and disposes them on unload, so several plugins can hook the same operation without merging, ordering or overwriting each other's callbacks.
 
 > 📖 **Full SDK reference**: [CONTRIBUTING.md →](./CONTRIBUTING.md)
 
