@@ -287,7 +287,7 @@ Workflow automatically recovers after a process crash:
 
 ## MCP integration
 
-A workflow script can call MCP tools directly — no LLM round-trip:
+A workflow script can call MCP tools directly, with no LLM round-trip:
 
 ```ts
 const hits = await mcp.call("github__search_issues", { q: "is:open" })
@@ -318,7 +318,7 @@ mcp:
   the list of candidates).
 - **Discovery priority.** `workflow.yaml` is authoritative: it is the only
   source that carries a transport. `ctx.mcp.list()` reports names and statuses
-  only, so it is used to skip a server the host has disabled — never to define
+  only, so it is used to skip a server the host has disabled, never to define
   one. A server absent from the host list still works.
 - **Lifecycle.** Connections are lazy (nothing is spawned until the first
   call), reconnects back off 200 ms → 5 s, every call has a timeout, and all
