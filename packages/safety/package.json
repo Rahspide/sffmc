@@ -4,6 +4,10 @@
   "category": "msp",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
   "dependencies": {
     "@opencode/plugin": "2.4.5",
     "@sffmc/utilities": "workspace:*",
