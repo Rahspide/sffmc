@@ -32,6 +32,7 @@ dependencies/
 /audit-report-*.md
 
 # Session handoffs and agent state-archive (not tracked)
+/state.md
 /state-archive/
 /*handoff*.md
 /*HANDOFF*.md
