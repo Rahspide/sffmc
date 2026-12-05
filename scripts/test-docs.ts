@@ -504,17 +504,17 @@ function checkSffmcCli(live: boolean): void {
 }
 
 // --------------------------------------------------------------------------
-// Check 9 — sffmc init --all adds 5 plugins (live)
+// Check 9 — sffmc init --all writes v2 plugin directories (live)
 // --------------------------------------------------------------------------
 
 function checkSffmcInitAll(live: boolean): void {
   if (!live) {
-    record("sffmc_init_all_adds_5", "skip", "live check (pass --live to run)")
+    record("sffmc_init_all_adds_dirs", "skip", "live check (pass --live to run)")
     return
   }
   const cli = join(REPO_ROOT, "bin", "sffmc")
   if (!existsSync(cli)) {
-    record("sffmc_init_all_adds_5", "fail", `bin/sffmc missing`)
+    record("sffmc_init_all_adds_dirs", "fail", `bin/sffmc missing`)
     return
   }
 
@@ -528,7 +528,7 @@ function checkSffmcInitAll(live: boolean): void {
       safeExec("command -v jq")
     } catch {
       record(
-        "sffmc_init_all_adds_5",
+        "sffmc_init_all_adds_dirs",
         "fail",
         "jq not on PATH — required by sffmc init",
       )
@@ -551,33 +551,65 @@ function checkSffmcInitAll(live: boolean): void {
       const err = e as { stdout?: string; stderr?: string; message: string }
       stdout = (err.stdout ?? "") + (err.stderr ?? "")
       record(
-        "sffmc_init_all_adds_5",
+        "sffmc_init_all_adds_dirs",
         "fail",
         `sffmc init failed: ${err.message}; output: ${stdout.slice(0, 400)}`,
       )
       return
     }
 
-    // Count plugin entries
+    // OpenCode v2 reads "plugins"; every entry must be an existing directory
+    // whose root holds the plugin entrypoint.
     const after = JSON.parse(readFileSync(cfgFile, "utf8")) as {
+      plugins?: unknown[]
       plugin?: unknown[]
     }
-    const plugins = Array.isArray(after.plugin) ? after.plugin : []
-    const count = plugins.length
+    const entries = Array.isArray(after.plugins) ? after.plugins : []
+    // `sffmc init` writes plain string paths; a non-string entry (the legal
+    // {"package": ...} object form) is not something init produces, so it
+    // surfaces below as "not an absolute path".
+    const paths = entries.map((entry) => String(entry))
+    const problems: string[] = []
+    if (entries.length !== 6) {
+      problems.push(`expected 6 directory entries, got ${entries.length}`)
+    }
+    if (Array.isArray(after.plugin)) {
+      problems.push("v1 `plugin` key written")
+    }
+    for (const p of paths) {
+      if (!p || !p.startsWith("/")) {
+        problems.push(`not an absolute path: ${p}`)
+        continue
+      }
+      if (!existsSync(join(p, "index.ts")) && !existsSync(join(p, "server.ts"))) {
+        problems.push(`no entrypoint in ${p}`)
+      }
+    }
 
-    if (count === 5) {
+    // Second run must be a no-op.
+    const before = readFileSync(cfgFile, "utf8")
+    try {
+      safeExec(`bash "${cli}" init --all --yes`, REPO_ROOT, {
+        ...process.env,
+        XDG_CONFIG_HOME: sandbox,
+        HOME: sandbox,
+        SFFMC_AUTO_YES: "1",
+      })
+    } catch (e) {
+      problems.push(`second init failed: ${(e as Error).message}`)
+    }
+    const afterSecond = readFileSync(cfgFile, "utf8")
+    if (before !== afterSecond) problems.push("second init changed the config")
+
+    if (problems.length === 0) {
       record(
-        "sffmc_init_all_adds_5",
+        "sffmc_init_all_adds_dirs",
         "ok",
-        `init --all added 5 plugin entries to sandbox config`,
+        `init --all added ${entries.length} v2 plugin directories, idempotent`,
       )
       return
     }
-    record(
-      "sffmc_init_all_adds_5",
-      "fail",
-      `expected 5 plugin entries after init --all, got ${count}`,
-    )
+    record("sffmc_init_all_adds_dirs", "fail", problems.join("; "))
   } finally {
     try {
       rmSync(sandbox, { recursive: true, force: true })
