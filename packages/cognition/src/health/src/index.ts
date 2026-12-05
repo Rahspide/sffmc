@@ -6,13 +6,14 @@
 // `checks/*.ts`, the shared helpers in `helpers.ts`, the config in
 // `config.ts`. This file re-exports the public schema, wires the 14 checks
 // into `ALL_CHECKS` / `runAllChecks`, and provides the plugin entry
-// (`id` / `server`).
+// (`id` / `plugin` via `Plugin.define`).
 //
 // Why a thin orchestrator: easier to read (1 page vs 23 pages), easier
 // to add a new check (one new file in `checks/`, one import here), and
 // per-check unit tests live next to the check implementation.
 
-import type { PluginContext } from "@sffmc/utilities";
+import { Plugin } from "@opencode/plugin";
+import type { SffmcPlugin } from "@sffmc/utilities";
 
 import { type CheckFn, type HealthResult } from "./check-factory.ts";
 
@@ -81,14 +82,16 @@ export async function runAllChecks(
 // Plugin entry
 // ---------------------------------------------------------------------------
 
-export const id = "@sffmc/cognition"
-export const server = async (ctx: PluginContext) => {
-  // SAFETY: invariant — PluginContext declares projectRoot:string (utilities/src/context.ts); casts retained for indexer access
-  const repoRoot = (ctx as { projectRoot: string }).projectRoot;
+export const id = "sffmc.cognition.health"
+export const plugin = Plugin.define({
+  id,
+  async setup(ctx) {
+    // The load directory is the repository root this plugin instance serves.
+    const repoRoot = ctx.location.directory;
 
-  return {
-    tool: {
-      sffmc_health: {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "sffmc_health",
         description: `Run 13 diagnostic checks on the SFFMC monorepo to verify plugin health.
 
 Checks performed (one per file in packages/cognition/src/health/src/checks/):
@@ -108,7 +111,7 @@ Checks performed (one per file in packages/cognition/src/health/src/checks/):
 
 Returns JSON with ok (boolean), checks[] (per-check status), and summary (string).
 Use this before releases or after plugin changes to catch regressions early.`,
-        parameters: {
+        input: {
           type: "object",
           properties: {
             paths: {
@@ -119,14 +122,13 @@ Use this before releases or after plugin changes to catch regressions early.`,
           },
           required: [],
         },
-        execute: async (_args?: { paths?: string[] }) => {
-          const root = repoRoot;
-          const result = await runAllChecks(root);
-          return JSON.stringify(result, null, 2);
+        async execute(_args) {
+          const result = await runAllChecks(repoRoot);
+          return { content: JSON.stringify(result, null, 2) };
         },
-      },
-    },
-  };
-};
+      });
+    });
+  },
+} satisfies SffmcPlugin);
 
-export default { id, server }
+export default plugin;

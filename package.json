@@ -46,6 +46,7 @@
     "test:lint": "node --test tools/oxlint/anti-slop/rules/*.test.ts tools/oxlint/anti-slop/effect/rules/*.test.ts"
   },
   "devDependencies": {
+    "@opencode/plugin": "2.4.5",
     "@oxlint/plugins": "1.96.0",
     "husky": "^9.1.7",
     "oxlint": "1.96.0",

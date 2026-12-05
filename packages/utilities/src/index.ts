@@ -2,6 +2,11 @@
 // @sffmc/utilities — see ../../LICENSE
 
 export { loadConfig, SAFE_REPETITION_LIMIT, validateSafeRegex } from "./config.ts"
+import type { Plugin } from "@opencode/plugin"
+
+/** Native V2 plugin contract, re-exported so SFFMC packages do not repeat the type import. */
+export type SffmcPlugin = Plugin.Plugin
+
 export type { PluginContext } from "./context.ts"
 export { __listBuiltinRedactionRules, __resetRedactionCache, ensureRedactionRules, isSensitiveFilename, isSensitiveSourcePath, redactSecrets } from "./redact-secrets.ts"
 export type { RedactionCategory, RedactionResult } from "./redact-secrets.ts"
