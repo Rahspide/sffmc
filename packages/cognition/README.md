@@ -1,6 +1,6 @@
 # @sffmc/cognition
 
-**Parallel reasoning + structured-workflow skills + plugin health diagnostics for OpenCode.** Three formerly-separate sub-features (`@sffmc/max-mode`, `@sffmc/compose`, `@sffmc/health`) live here as internal sub-folders; the package entry composes them into one plugin via `mergeHooks()`.
+**Parallel reasoning + structured-workflow skills + plugin health diagnostics for OpenCode.** Three formerly-separate sub-features (`@sffmc/max-mode`, `@sffmc/compose`, `@sffmc/health`) live here as internal sub-folders. Each is a native OpenCode v2 plugin with its own id (`sffmc.cognition.max-mode`, `sffmc.cognition.compose`, `sffmc.cognition.health`).
 
 ## What's inside
 
@@ -10,10 +10,10 @@
 
 ## Architecture
 
-- `packages/cognition/src/index.ts` - composes the three sub-features with `mergeHooks()`
-- `packages/cognition/src/max-mode/src/index.ts` - `maxMode()` implementation
-- `packages/cognition/src/compose/src/index.ts` - skill registry
-- `packages/cognition/src/health/src/index.ts` - health tool implementation
+- `packages/cognition/src/index.ts` - re-exports the three sub-feature plugins and lists them in `plugins`
+- `packages/cognition/src/max-mode/src/index.ts` - `sffmc.cognition.max-mode` entry (`/max` prompt hook + one context hook)
+- `packages/cognition/src/compose/src/index.ts` - `sffmc.cognition.compose` entry (`compose_skill` tool)
+- `packages/cognition/src/health/src/index.ts` - `sffmc.cognition.health` entry (`sffmc_health` tool)
 
 ## Install
 

@@ -1,4 +1,15 @@
-import { type RichPluginContext } from "@sffmc/utilities";
+import { parseModelRef, type TextInput } from "./model-ref.ts";
+
+/** The slice of the v2 plugin context max-mode's LLM calls need.
+ *  Structural so tests can pass a minimal object; the real context is
+ *  assignable to it. */
+export interface GenerateContext {
+  readonly experimental: {
+    readonly generate: {
+      text: (input: TextInput) => Promise<{ text: string }>;
+    };
+  };
+}
 
 /** Hard cap on the number of parallel LLM candidates. Prevents users
  *  from setting n_candidates to very high values (e.g. 100) which would
@@ -16,7 +27,7 @@ import { type RichPluginContext } from "@sffmc/utilities";
  *  hardcode-migration-plan.md §2.6 — max-mode checkpoint integration). Rationale:
  *
  *  1. Budget protection is the primary constraint. Each candidate is
- *     a separate `session.message()` call — the LLM API charges per
+ *     a separate `experimental.generate.text` call — the LLM API charges per
  *     call AND per token. With 50 candidates on a 1k-token prompt,
  *     one dream cycle burns ~50k tokens plus the multiplier for
  *     `temperature` variance. Most users run max-mode interactively
@@ -74,52 +85,44 @@ interface GenerateConfig {
   maxCandidates?: number;
 }
 
+/** Build one candidate's prompt. v2 `experimental.generate.text` takes a
+ *  single prompt string (no system/user list), so the v1 system + user
+ *  messages are joined in that order without changing either body. */
 export function buildCandidatePrompt(
   userPrompt: string,
   candidateIndex: number,
   totalCandidates: number,
-): Array<{ role: string; content: string }> {
+): string {
   return [
-    {
-      role: "system",
-      content: [
-        `You are Candidate #${candidateIndex + 1} of ${totalCandidates} solving a problem.`,
-        `Generate your best solution.`,
-        `You may suggest tool calls, but they will NOT be executed — they are for review only.`,
-        `Be thorough and complete. Output your full reasoning and final answer.`,
-      ].join("\n"),
-    },
-    {
-      role: "user",
-      content: userPrompt,
-    },
-  ];
+    `You are Candidate #${candidateIndex + 1} of ${totalCandidates} solving a problem.`,
+    `Generate your best solution.`,
+    `You may suggest tool calls, but they will NOT be executed — they are for review only.`,
+    `Be thorough and complete. Output your full reasoning and final answer.`,
+    "",
+    userPrompt,
+  ].join("\n");
 }
 
 export async function generateCandidates(
   prompt: string,
   config: GenerateConfig,
-  ctx: RichPluginContext,
+  ctx: GenerateContext,
 ): Promise<Candidate[]> {
-  const session = ctx.client?.session;
-  if (!session?.message) {
-    throw new Error("[max-mode] SDK client.session.message() not available");
-  }
-
-  const model = config.models[0] || String(ctx.config?.model || "");
+  const generate = ctx.experimental.generate.text;
+  const model = parseModelRef(config.models[0]);
   const candidates: Candidate[] = [];
   // max-mode checkpoint integration —  release migration. Safety cap: clamp requested candidateCount to the
   // configured maxCandidates (default 10, matching v0.14.x const). This
   // is the deliberate budget guard — see block comment above.
   const candidateCount = Math.min(config.n, config.maxCandidates ?? 10);
 
-  const requests = Array.from({ length: candidateCount }, (_, i) =>
-    session.message!({
-      messages: buildCandidatePrompt(prompt, i, candidateCount),
-      model,
-      temperature: config.temperature,
-    }),
-  );
+  const requests = Array.from({ length: candidateCount }, (_, i) => {
+    const input: TextInput = {
+      prompt: buildCandidatePrompt(prompt, i, candidateCount),
+    };
+    if (model) input.model = model;
+    return generate(input);
+  });
 
   const results = await Promise.allSettled(requests);
 
@@ -136,28 +139,15 @@ export async function generateCandidates(
       continue;
     }
 
-    const response = result.value;
-    const textParts: string[] = [];
-    const toolCalls: ToolCall[] = [];
-
-    for (const part of response.content) {
-      if (part.type === "text" && part.text) {
-        textParts.push(part.text);
-      } else if (part.type === "toolCall" && part.toolCall) {
-        toolCalls.push({
-          name: part.toolCall.name,
-          args: part.toolCall.args || {},
-          id: part.toolCall.id,
-        });
-      }
-    }
-
+    // v2 generate.text returns text only: no tool calls and no token usage.
+    // The Candidate shape keeps both fields so the judge/winner code is
+    // unchanged; `toolCalls` stays empty and `tokens` stays 0.
     candidates.push({
       id: `candidate-${i}`,
       temperature: config.temperature,
-      draft: textParts.join("\n"),
-      toolCalls,
-      tokens: response.usage?.totalTokens ?? 0,
+      draft: result.value.text,
+      toolCalls: [],
+      tokens: 0,
     });
   }
 

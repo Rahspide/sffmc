@@ -144,9 +144,9 @@ describe("max-mode dream integration — maxMode.fallbackConfidence (YAML overri
 // ===========================================================================
 
 describe("max-mode dream integration — judgeCandidates uses configured fallbackConfidence", () => {
-  it("(c) SDK unavailable → verdict.confidence === fallbackConfidence (0.5)", async () => {
+  it("(c) LLM unavailable → verdict.confidence === fallbackConfidence (0.5)", async () => {
     // Pass 0.5 explicitly as the 5th arg to verify the value flows through
-    // to `fallbackVerdict()` when the SDK is absent.
+    // to `fallbackVerdict()` when the LLM port is absent.
     const verdict = await judgeCandidates(
       candidates,
       "test-model",
@@ -158,13 +158,13 @@ describe("max-mode dream integration — judgeCandidates uses configured fallbac
     expect(verdict.confidence).toBe(0.5);
   });
 
-  it("(c) SDK throws → verdict.confidence === fallbackConfidence (0.5)", async () => {
-    const mockMessage = async () => {
+  it("(c) LLM throws → verdict.confidence === fallbackConfidence (0.5)", async () => {
+    const mockGenerate = async () => {
       throw new Error("network error");
     };
     // SAFETY: test mock — ctx shape narrowed via satisfies; no annotation, single inference
     const ctx = {
-      client: { session: { message: mockMessage } },
+      experimental: { generate: { text: mockGenerate } },
     } satisfies Parameters<typeof judgeCandidates>[2];
 
     const verdict = await judgeCandidates(
@@ -177,14 +177,11 @@ describe("max-mode dream integration — judgeCandidates uses configured fallbac
     expect(verdict.confidence).toBe(0.5);
   });
 
-  it("(c) SDK returns unparseable verdict → fallbackConfidence flows through", async () => {
-    const mockMessage = async () => ({
-      content: [{ type: "text" as const, text: "I pick number 2!" }],
-      usage: { totalTokens: 50 },
-    });
+  it("(c) LLM returns unparseable verdict → fallbackConfidence flows through", async () => {
+    const mockGenerate = async () => ({ text: "I pick number 2!" });
     // SAFETY: test mock — ctx shape narrowed via satisfies; no annotation, single inference
     const ctx = {
-      client: { session: { message: mockMessage } },
+      experimental: { generate: { text: mockGenerate } },
     } satisfies Parameters<typeof judgeCandidates>[2];
 
     const verdict = await judgeCandidates(
@@ -197,21 +194,15 @@ describe("max-mode dream integration — judgeCandidates uses configured fallbac
     expect(verdict.confidence).toBe(0.5);
   });
 
-  it("(c) SDK succeeds → fallbackConfidence is NOT used (verdict.confidence comes from LLM)", async () => {
+  it("(c) LLM succeeds → fallbackConfidence is NOT used (verdict.confidence comes from LLM)", async () => {
     // When the judge LLM returns a valid verdict, the LLM's confidence wins.
     // The fallbackConfidence arg must NOT overwrite it.
-    const mockMessage = async () => ({
-      content: [
-        {
-          type: "text" as const,
-          text: '{"winner": 0, "reasoning": "more concise", "confidence": 0.92}',
-        },
-      ],
-      usage: { totalTokens: 50 },
+    const mockGenerate = async () => ({
+      text: '{"winner": 0, "reasoning": "more concise", "confidence": 0.92}',
     });
     // SAFETY: test mock — ctx shape narrowed via satisfies; no annotation, single inference
     const ctx = {
-      client: { session: { message: mockMessage } },
+      experimental: { generate: { text: mockGenerate } },
     } satisfies Parameters<typeof judgeCandidates>[2];
 
     const verdict = await judgeCandidates(

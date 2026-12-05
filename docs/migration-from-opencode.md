@@ -23,7 +23,7 @@ If you know one, you know all three. The differences are in what gets injected i
 | **Memory** | No | Built-in (hardcoded) | Plugin (`@sffmc/memory`) |
 | **Rules** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
 | **Watchdog** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
-| **Max Mode** | No | Built-in (hardcoded) | Legacy `@sffmc/cognition` surface; native v2 `/max` ownership not confirmed |
+| **Max Mode** | No | Built-in (hardcoded) | Plugin (`sffmc.cognition.max-mode`) — `/max` runs from the admitted-prompt hook in v2 |
 | **Auto-Max triggers** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
 | **Dynamic Workflow** | No | Built-in (hardcoded) | Plugin (`@sffmc/runtime`) |
 | **Verify skill** | No | Built-in (hardcoded) | Plugin (`@sffmc/cognition`) |
@@ -153,7 +153,7 @@ cp ~/.local/share/mimo/mimo.db ~/.local/share/opencode/opencode.db
 # 4. Install SFFMC plugins (see "OpenCode → SFFMC" above)
 ```
 
-**What you keep**: Memory (starts fresh in SFFMC - MiMo-Code's memory format is different), Rules (SFFMC rules are YAML, customizable), Max Mode (legacy `/max` command surface; ownership is not confirmed in the v2 path), all 7 built-in workflows (`deep-research`, `plan`, `tdd`, `refactor`, `security-audit`, `doc-gen`, `lib-migrate`). All shipped in v0.16.0.
+**What you keep**: Memory (starts fresh in SFFMC - MiMo-Code's memory format is different), Rules (SFFMC rules are YAML, customizable), Max Mode (`sffmc.cognition.max-mode`; `/max` is an admitted prompt, not a host command, so it runs from the prompt hook), all 7 built-in workflows (`deep-research`, `plan`, `tdd`, `refactor`, `security-audit`, `doc-gen`, `lib-migrate`). All shipped in v0.16.0.
 
 ## The 5 Issues to Know
 

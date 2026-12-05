@@ -1,209 +1,158 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/cognition — see ../../LICENSE
+//
+// Max-mode v2 registrations.
+//
+// v1 shape → v2 registration:
+//   `command.execute.before`                  → `ctx.session.hook("prompt")`
+//   `experimental.chat.system.transform` +
+//   `experimental.chat.messages.transform`    → ONE `ctx.session.hook("context")`
+//   `tool.execute.before` (dead placeholder)  → not registered (see below)
+//   `client.session.message()`                → `ctx.experimental.generate.text`
+//
+// Why `prompt` and not `ctx.command.transform`: /max does not own or replace a
+// host command — it observes an admitted prompt, generates candidates and
+// stashes the winner for the next request's context. `command.transform` only
+// reaches commands the plugin itself defines, so the prompt hook is the
+// faithful v2 equivalent. Limitation: a `/max` that the host resolves as a
+// slash command (never admitted as prompt text) does not reach this hook.
+//
+// Why one `context` callback: the v1 pair of transforms raced to consume the
+// same one-shot winner, so the winner landed as a system part in one run and
+// an assistant message in the next. The v2 `context` event carries both
+// `system` and `messages`; max-mode now injects deterministically as a system
+// part (the stated intent of the v1 comment) and never duplicates it.
 
-import { createLogger, MAX_COMMAND } from "@sffmc/utilities";
-import type { RichPluginContext } from "@sffmc/utilities";
-import * as v from "valibot";
-import { generateCandidates } from "./candidates";
-import { judgeCandidates } from "./judge";
-import { resetRestoreState } from "./restore";
-import {
-  estimateCost,
-  type PluginState,
-} from "./max-mode-config";
-import { buildWinnerMessage, consumeWinnerResult } from "./max-mode-winner";
+import { MAX_COMMAND, createLogger } from "@sffmc/utilities"
+import type { SffmcPlugin } from "@sffmc/utilities"
+import { generateCandidates } from "./candidates"
+import { judgeCandidates } from "./judge"
+import { resetRestoreState } from "./restore"
+import type { PluginState } from "./max-mode-config"
+import { buildWinnerMessage, consumeWinnerResult } from "./max-mode-winner"
 
-const log = createLogger("max-mode");
+const log = createLogger("max-mode")
 
-/** Valibot schema for the OpenCode `command.execute.before` hook context.
- *  The SDK emits this shape; we narrow via `v.parse` so downstream code
- *  gets typed `command`, `sessionID`, and `prompt` fields. */
-const CommandContextSchema = v.object({
-  command: v.string(),
-  sessionID: v.string(),
-  prompt: v.optional(v.string()),
-});
+/** v2 setup context — the exact SDK type, so the registrations cannot drift. */
+export type MaxModeContext = Parameters<SffmcPlugin["setup"]>[0]
 
-/** Parsed `command.execute.before` hook context — the domain type the
- *  hook body actually operates on after `v.parse(CommandContextSchema, …)`. */
-type CommandContext = v.InferOutput<typeof CommandContextSchema>;
-
-/** SDK-emitted input to the `command.execute.before` hook. Aliased so
- *  the parameter type is domain-named (not the `unknown` keyword) and
- *  the no-unknown-parameters rule is satisfied. The Valibot schema is
- *  the source of truth for runtime shape; this alias just signals the
- *  boundary type to the type system. */
-type CommandContextInput = CommandContext | Record<string, never> | string | number | boolean | null;
-
-/** Valibot schema for the OpenCode `experimental.chat.messages.transform`
- *  input. Only the `sessionID` field is read; the rest of the SDK shape
- *  is opaque. */
-const ChatMessagesInputSchema = v.object({
-  sessionID: v.optional(v.string()),
-});
-
-/** Parsed `experimental.chat.messages.transform` hook input. */
-type ChatMessagesInputParsed = v.InferOutput<typeof ChatMessagesInputSchema>;
-
-/** SDK-emitted input to the `experimental.chat.messages.transform` hook.
- *  Aliased so the parameter type is domain-named (not the `unknown`
- *  keyword) and the no-unknown-parameters rule is satisfied. */
-type ChatMessagesInput = ChatMessagesInputParsed | Record<string, never> | string | number | boolean | null;
+type Registration = { dispose: () => Promise<void> }
 
 /**
- * Build the hook handler bag for max-mode. Each handler closes over
- * `state` (per-instance) and `ctx` (plugin context). The handlers
- * decide whether to run, run candidates+judge+winner, and stash the
- * formatted message for the chat transforms to inject.
+ * Register max-mode's two session hooks. Returns a teardown that disposes them
+ * in reverse order. The prompt hook is registered first so a `/max` admitted
+ * before the first context event can still be picked up by it.
  */
-export function createMaxModeHooks(
+export async function registerMaxMode(
+  ctx: MaxModeContext,
   state: PluginState,
-  ctx: RichPluginContext,
-) {
-  const config = state.config;
+): Promise<() => Promise<void>> {
+  const config = state.config
+  const registrations: Registration[] = []
 
-  return {
-    "command.execute.before": async (rawCmdCtx: CommandContextInput) => {
-      const cmdCtx = v.parse(CommandContextSchema, rawCmdCtx);
-      const cmd = cmdCtx.command.trim();
-
-      if (!cmd.startsWith(MAX_COMMAND)) return;
-
-      const isDryRun = cmd.includes("--dry-run");
-      const isExecute = cmd.includes("execute");
-
-      if (isExecute) {
-        // /max execute — clear schema-only mode and re-arm the toolset for
-        // real execution. resetRestoreState is a no-op (state is per-session),
-        // but we still call it as a documented checkpoint for the re-arm path.
-        resetRestoreState();
-        state.maxUsedThisSession = false;
-        return;
-      }
-
-      // Prevent re-entry
-      if (state.maxUsedThisSession) {
-        return;
-      }
-
-      const session = ctx.client?.session;
-      if (!session?.message) {
-        log.warn("SDK client.session.message() not available — cannot run Max Mode");
-        return;
-      }
-
-      state.maxUsedThisSession = true;
-
-      // Extract prompt from context (the user message that triggered /max)
-      // cmdCtx is parsed from CommandContextSchema, so .prompt is `string | undefined`.
-      const prompt = cmdCtx.prompt || "Solve the current problem with maximum quality.";
-
-      if (isDryRun || config.dry_run) {
-        log.warn(`DRY RUN: would generate ${config.n_candidates} candidates using model ${config.candidate_models[0] || "default"} at temperature ${config.candidate_temperature}`);
-        log.warn(`Estimated cost: ~${config.n_candidates}x single call (budget cap: ${config.budget_cap_multiplier}x)`);
-        return;
-      }
-
-      const budgetCap = config.budget_cap_multiplier;
-      log.warn(`Generating ${config.n_candidates} candidates (budget cap: ${budgetCap}x)...`);
-
+  async function cleanup(): Promise<void> {
+    for (let i = registrations.length - 1; i >= 0; i--) {
       try {
-        const candidates = await generateCandidates(
-          prompt,
-          {
-            n: config.n_candidates,
-            models: config.candidate_models,
-            temperature: config.candidate_temperature,
-            // max-mode checkpoint integration —  release migration. Safety cap on parallel
-            // candidates. candidates.ts enforces
-            // `Math.min(config.n, config.maxCandidates ?? 10)`.
-            maxCandidates: config.maxCandidates,
-          },
-          ctx,
-        );
-
-        const totalCost = estimateCost(candidates);
-        log.warn(`Generated ${candidates.length} candidates, ${totalCost} tokens`);
-
-        const verdict = await judgeCandidates(
-          candidates,
-          config.judge_model,
-          ctx,
-          // max-mode chokidar migration —  release migration. Max chars of each draft sent
-          // to the judge. judge.ts truncates each draft before it enters
-          // the judge prompt.
-          config.judgeDraftMaxChars,
-          // max-mode dream integration —  release migration. Confidence stamped on fallback
-          // verdicts (SDK offline / parse failure / empty response).
-          // Distinct from judge-reported confidence.
-          config.fallbackConfidence,
-        );
-
-        const winner = candidates[verdict.winner];
-        const message = buildWinnerMessage(winner, verdict);
-
-        log.warn(`Winner: Candidate #${verdict.winner + 1}, confidence: ${(verdict.confidence * 100).toFixed(0)}%`);
-
-        // Inject winner as system message via the command context
-        // The actual injection depends on how the SDK exposes message manipulation
-        // For now, store in a per-instance side-channel that can be picked up by chat transforms
-        state.pendingResults.set(cmdCtx.sessionID, {
-          winner,
-          verdict,
-          message,
-        });
-      } catch (err) {
-        log.warn(`Error: ${String(err)}`);
-        state.maxUsedThisSession = false;
+        await registrations[i].dispose()
+      } catch {
+        // Disposal is best-effort; continue with the rest.
       }
-    },
+    }
+    registrations.length = 0
+  }
 
-    "experimental.chat.system.transform": async (
-      _input: { sessionID?: string },
-      data: { system: string[] },
-    ) => {
-      const sessionID = _input.sessionID;
-      if (!sessionID) return data;
-      const message = consumeWinnerResult(state, sessionID);
-      if (message !== undefined) {
-        data.system.push(message);
-      }
-      return data;
-    },
+  try {
+    registrations.push(
+      await ctx.session.hook("prompt", async (event) => {
+        const text = event.prompt.text.trim()
+        if (!text.startsWith(MAX_COMMAND)) return
 
-    "tool.execute.before": async (
-      _toolCtx: { tool: string },
-      _args: { args: Record<string, never> },
-    ) => {
-      // Schema-only mode is reserved for future use; today the strip happens
-      // upstream of tool.execute.before. The placeholder write to _args.args
-      // was dead — nothing on the consumer side reads _schemaOnly.
-      // The `_args` parameter is declared with an empty record value type
-      // because this hook does not read the tool arguments — the actual
-      // SDK call passes an object whose schema lives upstream.
-      void _args;
-    },
+        const sessionID = String(event.sessionID)
+        const isDryRun = text.includes("--dry-run")
+        const isExecute = text.includes("execute")
 
-    "experimental.chat.messages.transform": async (
-      rawInput: ChatMessagesInput,
-      data: {
-        messages: Array<{ role: string; content: string }>;
-      },
-    ) => {
-      const sessionID =
-        rawInput && v.is(v.object({}), rawInput)
-          ? // SAFETY: narrowed by v.optional parse below
-            (v.parse(v.optional(ChatMessagesInputSchema), rawInput) ?? "")
-          : "";
-      if (!sessionID) return data;
-      const message = consumeWinnerResult(state, sessionID);
-      if (message !== undefined) {
-        data.messages.push({
-          role: "assistant",
-          content: message,
-        });
-      }
-      return data;
-    },
-  };
+        if (isExecute) {
+          // /max execute — clear schema-only mode and re-arm this session.
+          // resetRestoreState is a no-op (state is per-instance), kept as the
+          // documented re-arm checkpoint.
+          resetRestoreState()
+          state.maxUsedSessions.delete(sessionID)
+          return
+        }
+
+        // Prevent re-entry for this session only.
+        if (state.maxUsedSessions.has(sessionID)) return
+        state.maxUsedSessions.add(sessionID)
+
+        // The v1 hook received the command's own `prompt` field; the v2 prompt
+        // hook sees the whole admitted text, so strip the leading `/max`.
+        const prompt =
+          text.slice(MAX_COMMAND.length).trim() ||
+          "Solve the current problem with maximum quality."
+
+        if (isDryRun || config.dry_run) {
+          log.warn(`DRY RUN: would generate ${config.n_candidates} candidates using model ${config.candidate_models[0] || "default"} at temperature ${config.candidate_temperature}`)
+          log.warn(`Estimated cost: ~${config.n_candidates}x single call (budget cap: ${config.budget_cap_multiplier}x)`)
+          return
+        }
+
+        log.warn(`Generating ${config.n_candidates} candidates (budget cap: ${config.budget_cap_multiplier}x)...`)
+
+        try {
+          const candidates = await generateCandidates(
+            prompt,
+            {
+              n: config.n_candidates,
+              models: config.candidate_models,
+              temperature: config.candidate_temperature,
+              // max-mode checkpoint integration —  release migration. Safety cap on parallel
+              // candidates. candidates.ts enforces
+              // `Math.min(config.n, config.maxCandidates ?? 10)`.
+              maxCandidates: config.maxCandidates,
+            },
+            ctx,
+          )
+
+          log.warn(`Generated ${candidates.length} candidates (v2 generate.text reports no token usage)`)
+
+          const verdict = await judgeCandidates(
+            candidates,
+            config.judge_model,
+            ctx,
+            // max-mode chokidar migration —  release migration. Max chars of each draft sent
+            // to the judge. judge.ts truncates each draft before it enters
+            // the judge prompt.
+            config.judgeDraftMaxChars,
+            // max-mode dream integration —  release migration. Confidence stamped on fallback
+            // verdicts (parse failure / empty response). Distinct from
+            // judge-reported confidence.
+            config.fallbackConfidence,
+          )
+
+          const winner = candidates[verdict.winner]
+          const message = buildWinnerMessage(winner, verdict)
+
+          log.warn(`Winner: Candidate #${verdict.winner + 1}, confidence: ${(verdict.confidence * 100).toFixed(0)}%`)
+
+          state.pendingResults.set(sessionID, { winner, verdict, message })
+        } catch (err) {
+          log.warn(`Error: ${String(err)}`)
+          state.maxUsedSessions.delete(sessionID)
+        }
+      }),
+    )
+
+    registrations.push(
+      await ctx.session.hook("context", async (event) => {
+        const message = consumeWinnerResult(state, String(event.sessionID))
+        if (message === undefined) return
+        event.system.push({ type: "text", text: message })
+      }),
+    )
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+
+  return cleanup
 }
