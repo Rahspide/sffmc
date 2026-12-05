@@ -34,6 +34,7 @@ import type {
   WorkflowOutcomeStore,
 } from "./types.ts"
 import type { RuntimeServices } from "./runtime-services.ts"
+import type { HostMcpServer } from "./mcp-types.ts"
 import { SCRIPT_DEADLINE_MS, getMaxConcurrentAgents } from "./constants.ts"
 import { createLogger } from "@sffmc/utilities"
 
@@ -109,11 +110,11 @@ export type GenerateFn = (args: GenerateArgs) => Promise<GenerateResult>
  *  MCP bridge hands to the sandbox. */
 export type ToolListFn = () => Promise<readonly string[]>
 
-/** Host tool dispatch. The v2 plugin context exposes no such surface to a
- *  plugin (a plugin calls tools only from inside its own tool execute
- *  context), so `index.ts` leaves this unset and `McpDispatcher` fails
- *  closed until wave 2e wires a real bridge. */
-export type ToolCallFn = (name: string, args: JsonValue) => Promise<JsonValue>
+/** Host MCP server inventory — `ctx.mcp.list()` narrowed to name+status.
+ *  The v2 host reports no transport (no command, no url), so this is advisory
+ *  only: `workflow.yaml` decides what the runtime connects to. See
+ *  `mcp-discovery.ts`. */
+export type HostMcpListFn = () => Promise<readonly HostMcpServer[]>
 
 export interface PluginContext {
   /** `ctx.options` narrowed to the workflow keys the engine reads — the
@@ -121,7 +122,9 @@ export interface PluginContext {
   config?: Partial<WorkflowConfig>
   generate?: GenerateFn
   toolList?: ToolListFn
-  toolCall?: ToolCallFn
+  /** v2 `ctx.mcp.list()` behind a port. Used solely to skip servers the host
+   *  reports as disabled; the runtime dials MCP servers itself. */
+  listHostMcp?: HostMcpListFn
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +218,9 @@ export class WorkflowRuntime {
     })
     this.mcpDispatcher = new McpDispatcher({
       getCtx: () => this.ctx,
+      // `workflow.yaml` → `mcp:` is the authoritative server list; the
+      // host port only contributes statuses (see mcp-discovery.ts).
+      getServers: () => this.runtimeConfig.getMcpServers(),
     })
     this.agentPrimitive = new AgentPrimitive({
       globalSem: this.globalSem,
@@ -532,6 +538,16 @@ export class WorkflowRuntime {
     this.flushManager.clearAll()
     // Close persistence (DB connection)
     this.persistence.close()
+  }
+
+  /** Close every MCP connection opened by this runtime.
+   *
+   *  Separate from `close()` because closing a stdio server means signalling
+   *  and waiting for a child process — asynchronous work that the synchronous
+   *  `close()` cannot do. The plugin's teardown awaits this first, then calls
+   *  `close()`. Idempotent. */
+  async closeMcp(): Promise<void> {
+    await this.services.mcpDispatcher.close()
   }
 
   /** Recover orphaned workflows on startup.

@@ -6,11 +6,14 @@
 // this file is the only adapter between that port and the OpenCode SDK.
 //   - `ctx.experimental.generate.text`   → port `generate`
 //   - `ctx.tool.list()`                  → port `toolList`
-//   - port `toolCall` stays unset        → MCP dispatch fails closed (wave 2e)
+//   - `ctx.mcp.list()`                   → port `listHostMcp` (advisory only:
+//     v2 reports name+status, no transport, so `workflow.yaml` → `mcp:` is
+//     what the runtime's own MCP client connects to)
 //   - v1 `config` hook                   → `recoverOrphanedWorkflows()` in setup
 //   - v1 `tool: { workflow }`            → one `ctx.tool.transform` registration
-// Teardown disposes the tool registration, then closes the runtime (aborts
-// live runs, clears flush timers, closes the persistence DB).
+// Teardown disposes the tool registration, closes every MCP connection (child
+// processes and HTTP sessions), then closes the runtime (aborts live runs,
+// clears flush timers, closes the persistence DB).
 
 import { Plugin } from "@opencode/plugin"
 import type { SffmcPlugin } from "@sffmc/utilities"
@@ -19,6 +22,7 @@ import * as v from "valibot"
 
 import { WorkflowRuntime } from "./runtime.ts"
 import type { PluginContext as RuntimeContext } from "./runtime.ts"
+import { HostMcpListSchema, type HostMcpServer } from "./mcp-types.ts"
 import { createWorkflowTool } from "./tool.ts"
 import type { WorkflowAgentFailedEvent, WorkflowFinishedEvent } from "./events.ts"
 import { DEFAULT_WORKFLOW_CONFIG, type WorkflowConfig } from "./types.ts"
@@ -88,6 +92,28 @@ function configFromOptions(
   return hasOverride ? overrides : undefined
 }
 
+/** Read `ctx.mcp.list()` and narrow it to the only two fields the runtime
+ *  can use. The v2 response is `{ location, data: McpServer[] }` where each
+ *  entry carries `name` and a tagged `status` — no command, url or headers,
+ *  which is why discovery treats it as advisory (`mcp-discovery.ts`).
+ *
+ *  A malformed or failed response yields an empty list ("no opinion"), never a
+ *  thrown error: MCP status must not stop a plugin from loading. */
+async function listHostMcpServers(ctx: NativeContext): Promise<readonly HostMcpServer[]> {
+  try {
+    const raw = await ctx.mcp.list()
+    const parsed = v.safeParse(HostMcpListSchema, raw)
+    if (!parsed.success) {
+      log.debug("ctx.mcp.list() returned an unexpected shape; ignoring it")
+      return []
+    }
+    return parsed.output.data
+  } catch (err) {
+    log.debug("ctx.mcp.list() failed; continuing without host MCP statuses:", err)
+    return []
+  }
+}
+
 /** Build the engine-facing port from the v2 setup context. */
 function runtimeContext(ctx: NativeContext): RuntimeContext {
   const port: RuntimeContext = {
@@ -97,8 +123,7 @@ function runtimeContext(ctx: NativeContext): RuntimeContext {
       const tools = await ctx.tool.list()
       return tools.map((tool) => tool.name)
     },
-    // `toolCall` is intentionally absent: the v2 plugin context has no host
-    // tool-call surface, so `McpDispatcher` fails closed until wave 2e.
+    listHostMcp: () => listHostMcpServers(ctx),
   }
   const config = configFromOptions(ctx.options)
   if (config) port.config = config
@@ -161,6 +186,13 @@ export const plugin = Plugin.define({
 
     return async () => {
       await registration.dispose()
+      // Release MCP child processes / HTTP sessions before the runtime drops
+      // its state. A teardown failure must not skip the rest of cleanup.
+      try {
+        await runtime.closeMcp()
+      } catch (err) {
+        log.warn("workflow: closing MCP connections failed:", err)
+      }
       runtime.close()
     }
   },

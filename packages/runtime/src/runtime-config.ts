@@ -17,13 +17,17 @@
 //   by constructing a new RuntimeConfig — no module-level cache to leak
 //   across tests.
 
-import { loadConfig } from "@sffmc/utilities"
+import { createLogger, loadConfig } from "@sffmc/utilities"
+import * as v from "valibot"
 import {
   DEFAULT_GRACE_PERIOD_MS,
   MAX_GRACE_PERIOD_MS,
   getWorkflowConfigSync,
 } from "./constants.ts"
 import { DEFAULT_WORKFLOW_CONFIG, type WorkflowConfig } from "./types.ts"
+import { McpServerSpecSchema, type McpServerSpec } from "./mcp-types.ts"
+
+const log = createLogger("workflow")
 
 export interface RuntimeConfigDeps {
   /** Optional options-derived overrides — the engine port's `config` field,
@@ -135,6 +139,7 @@ export class RuntimeConfig {
       maxWallClockMs: src.maxWallClockMs ?? DEFAULT_WORKFLOW_CONFIG.maxWallClockMs,
       perStepTimeoutMs: perStepTimeoutMsOverride ?? src.perStepTimeoutMs ?? DEFAULT_WORKFLOW_CONFIG.perStepTimeoutMs,
       gracePeriodMs: this.gracePeriodMs,
+      mcp: src.mcp ?? DEFAULT_WORKFLOW_CONFIG.mcp,
       maxDepth: ext.maxDepth,
       maxLifecycleAgents: ext.maxLifecycleAgents,
     }
@@ -152,5 +157,28 @@ export class RuntimeConfig {
    *  `recoverOrphanedWorkflows()` (synchronous read). */
   getGracePeriodMs(): number {
     return this.gracePeriodMs
+  }
+
+  /** MCP servers declared in `workflow.yaml` (`mcp:`).
+   *
+   *  The value arrives from YAML, so it is re-validated here: an entry with a
+   *  typo (unknown transport kind, empty command) is dropped with a warning
+   *  rather than reaching the client as a half-built transport. A YAML value
+   *  that is not a list at all is dropped wholesale. */
+  getMcpServers(): readonly McpServerSpec[] {
+    const raw = this.workflowConfig?.mcp
+    if (raw === undefined || !Array.isArray(raw)) return []
+    const servers: McpServerSpec[] = []
+    for (const entry of raw) {
+      const parsed = v.safeParse(McpServerSpecSchema, entry)
+      if (parsed.success) {
+        servers.push(parsed.output)
+      } else {
+        log.warn(
+          `workflow config: dropping invalid mcp entry — ${parsed.issues[0]?.message ?? "does not match McpServerSpec"}`,
+        )
+      }
+    }
+    return servers
   }
 }
