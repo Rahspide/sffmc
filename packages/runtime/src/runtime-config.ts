@@ -26,11 +26,12 @@ import {
 import { DEFAULT_WORKFLOW_CONFIG, type WorkflowConfig } from "./types.ts"
 
 export interface RuntimeConfigDeps {
-  /** Optional ctx.config (the OpenCode provider's plugin config) — used as
-   *  the legacy fallback when the runtime cache and the user YAML are both
-   *  empty. The runtime keeps the ctx reference so resolveConfig() can
-   *  read the fallback value at call-time (ctx can be mutated after
-   *  construction in tests). */
+  /** Optional options-derived overrides — the engine port's `config` field,
+   *  filled from the v2 `ctx.options` bag by `runtimeContext()` in
+   *  `src/index.ts`. Used as the fallback when the runtime cache and the
+   *  user YAML are both empty. The runtime keeps the reference so
+   *  resolveConfig() can read the fallback value at call-time (it can be
+   *  mutated after construction in tests). */
   getCtxConfig: () => Partial<WorkflowConfig> | undefined
 }
 
@@ -43,7 +44,7 @@ export class RuntimeConfig {
   /** SFFMC-loaded workflow config (maxSteps / maxTokens / maxWallClockMs /
    *  perStepTimeoutMs). Populated lazily by `loadWorkflowConfig()`. Tests
    *  inject via the constructor's `initial` parameter (sync, no YAML).
-   *  Resolution order: cache → ctx.config (OpenCode provider) → defaults. */
+   *  Resolution order: cache → options-derived config → defaults. */
   private workflowConfig: Required<WorkflowConfig> | null = null
   /** Flag to skip async YAML load when the test override is set. */
   private workflowConfigInjected: boolean = false
@@ -120,7 +121,7 @@ export class RuntimeConfig {
   }
 
   /** Resolve the effective workflow config for a step. Precedence:
-   *  runtime-cached (YAML or test override) → ctx.config (OpenCode
+   *  runtime-cached (YAML or test override) → options-derived config (OpenCode
    *  provider) → defaults. The extended config (maxDepth,
    *  maxLifecycleAgents) is read from the workflow-extended singleton. */
   resolve(

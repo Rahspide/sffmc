@@ -632,7 +632,7 @@ export class WorkflowRuntime {
   }
 
   /** v0.16.0 refactor (Phase 2): delegates to `RuntimeConfig.resolve()`.
-   *  The full precedence chain (cache > ctx.config > defaults) + extended
+   *  The full precedence chain (cache > options-derived config > defaults) + extended
    *  config (maxDepth, maxLifecycleAgents) lives in
    *  `src/runtime-config.ts`. Kept as a runtime method (not inlined at
    *  the two call sites in `start()` / `resume()`) so the call sites
