@@ -107,7 +107,7 @@ Checks performed (one per file in packages/cognition/src/health/src/checks/):
 10. changelog_currency — verifies CHANGELOG.md version matches root package.json (and bilingual CHANGELOG.ru.md sync)
 11. extra_opt_in — reports @sffmc/utilities opt-in status (informational; 3 opt-in features off by default)
 12. category_split — counts mimo-port + sffmc-original + composites = total packages
-13. composite_structure — verifies safety/memory composites have role + composes fields + mergeHooks() + listed features
+13. composite_structure — verifies safety/memory composites have role + composes fields + a v2 Plugin.define()/setup() entry (no v1 server()) + listed features
 
 Returns JSON with ok (boolean), checks[] (per-check status), and summary (string).
 Use this before releases or after plugin changes to catch regressions early.`,

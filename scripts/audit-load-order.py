@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 """Audit SFFMC plugin hooks and detect conflicts - v2.
 
-Key insight: find the server = async (...) => { ... } block first, then
-find the return { ... } inside it.
+Two entry shapes are recognised:
+
+* v1 (legacy): `server = async (...) => { ... return { "hook.name": fn } }`.
+* v2 (native): `Plugin.define({ id, setup(ctx) { ... } })`. Registrations are
+  calls such as `ctx.session.hook("context", ...)`, `ctx.tool.hook(
+  "execute.after", ...)`, `ctx.tool.transform(...)` and
+  `ctx.event.subscribe(...)`. They usually live in sub-files of the package,
+  so when a package's `src/index.ts` is a v2 entry the whole `src/` tree is
+  scanned.
+
+v2 registrations are normalised to the v1 hook name the health check's
+`safeMultiHooks` whitelist uses, so both shapes feed one conflict analysis.
 """
 
 import os
@@ -185,10 +195,81 @@ def extract_hook_keys(content: str) -> list[str]:
     return keys
 
 
+# ---------------------------------------------------------------------------
+# v2 (Plugin.define) parsing
+# ---------------------------------------------------------------------------
+
+# v2 registration → the canonical hook name used by the health check's
+# `safeMultiHooks` whitelist. Unknown names keep a namespaced form so a new
+# registration is still reported instead of silently dropped.
+V2_CANONICAL = {
+    ('session', 'prompt'): 'chat.message',
+    ('session', 'context'): 'experimental.chat.system.transform',
+    ('session', 'compaction'): 'experimental.chat.params',
+    ('session', 'generate'): 'experimental.chat.params',
+    ('session', 'title'): 'experimental.chat.params',
+    ('tool', 'execute.before'): 'tool.execute.before',
+    ('tool', 'execute.after'): 'tool.execute.after',
+}
+
+V2_TRANSFORM_CANONICAL = {
+    'tool': 'tool',
+    'command': 'command',
+}
+
+_HOOK_CALL = re.compile(
+    r'\bctx\s*\.\s*(session|tool|command)\s*\.\s*hook\s*\(\s*["\']([\w.]+)["\']'
+)
+_TRANSFORM_CALL = re.compile(r'\bctx\s*\.\s*(tool|command)\s*\.\s*transform\s*\(')
+_SUBSCRIBE_CALL = re.compile(r'\bctx\s*\.\s*event\s*\.\s*subscribe\s*\(')
+_V2_ENTRY = re.compile(r'\bPlugin\s*\.\s*define\s*\(')
+
+
+def extract_v2_hook_keys(content: str) -> list[str]:
+    """Extract normalised hook names from one v2 source file."""
+    # Comments mention hook names (e.g. the mapping table at the top of a
+    # file); strip them so only real calls are counted.
+    content = re.sub(r'/\*.*?\*/', '', content, flags=re.S)
+    content = re.sub(r'^\s*//.*$', '', content, flags=re.M)
+    keys: list[str] = []
+    for domain, name in _HOOK_CALL.findall(content):
+        keys.append(V2_CANONICAL.get((domain, name), f'{domain}.hook:{name}'))
+    for domain in _TRANSFORM_CALL.findall(content):
+        keys.append(V2_TRANSFORM_CANONICAL.get(domain, f'{domain}.transform'))
+    if _SUBSCRIBE_CALL.search(content):
+        keys.append('event')
+    return keys
+
+
+def scan_v2_package(pkg_dir: str) -> list[str]:
+    """Scan every non-test `.ts` file under `pkg_dir/src` for v2 registrations."""
+    keys: list[str] = []
+    src_dir = os.path.join(pkg_dir, 'src')
+    for dirpath, _dirs, files in os.walk(src_dir):
+        for fname in sorted(files):
+            if not fname.endswith('.ts') or fname.endswith('.test.ts'):
+                continue
+            try:
+                with open(os.path.join(dirpath, fname)) as f:
+                    content = f.read()
+            except OSError as err:
+                print(f'  ! could not read {os.path.join(dirpath, fname)}: {err}')
+                continue
+            keys.extend(extract_v2_hook_keys(content))
+    # Preserve first-seen order, drop duplicates.
+    seen = set()
+    unique = []
+    for key in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(key)
+    return unique
+
+
 def main():
     all_hooks = {}
     pkg_hooks = {}
-
     print('=== Hook keys per SFFMC plugin ===\n')
     for pkg in PKG_LIST:
         # pkg is a workspace-relative path (e.g. "packages/memory" or "shared");
@@ -200,7 +281,12 @@ def main():
             continue
         with open(path) as f:
             content = f.read()
-        keys = extract_hook_keys(content)
+        # A v2 package may be a single entry (`Plugin.define` in src/index.ts)
+        # or an aggregator whose sub-entries are deeper under src/. Scan the
+        # tree first; fall back to the v1 server() parse when it finds nothing.
+        keys = scan_v2_package(os.path.join(_REPO_ROOT, pkg))
+        if not keys:
+            keys = extract_hook_keys(content)
         pkg_hooks[pkg_name] = keys
         print(f'@sffmc/{pkg_name}:')
         for k in keys:

@@ -10,14 +10,15 @@ import { createCheck } from "../check-factory.ts";
 
 const log = createLogger("health:composite-structure");
 
-/** Check 13: Composite structure (v0.9.0).
- *  Validates each expected composite: directory exists, package.json
- *  has matching role + (optional) composes list, src/index.ts calls
- *  `mergeHooks()` and imports from `@sffmc/utilities`. Inverse check:
- *  no module outside expectedComposites claims a role.
- *  v0.15.4 expected composites: ["safety", "memory"] (agentic was
- *  dissolved in v0.15.0; its members are now internal sub-folders
- *  of safety/memory/runtime/cognition). */
+/** Check 13: Composite structure (v0.9.0; v2 entry form since the v2 port).
+ *  Validates each expected composite: directory exists, package.json has a
+ *  matching role + (optional) composes list, and `src/index.ts` is a native v2
+ *  plugin entry (`Plugin.define()` with a `setup()`), with no leftover v1
+ *  `server()` entry. Inverse check: no module outside expectedComposites
+ *  claims a role.
+ *  v0.15.4 expected composites: ["safety", "memory"] (agentic was dissolved in
+ *  v0.15.0; its members are now internal sub-folders of
+ *  safety/memory/runtime/cognition). */
 export const checkCompositeStructure = createCheck("composite_structure", async (repoRoot) => {
   const expectedComposites = getHealthConfigSync().expectedComposites
   const errors: string[] = [];
@@ -62,12 +63,20 @@ export const checkCompositeStructure = createCheck("composite_structure", async 
       errors.push(`${compositeName}: could not read package.json (${err})`);
     }
 
-    // 4. src/index.ts uses mergeHooks
+    // 4. src/index.ts is a native v2 plugin entry
     const indexPath = join(compositeDir, "src", "index.ts");
     try {
       const content = await readFile(indexPath, "utf-8");
-      if (!/mergeHooks\s*\(/.test(content)) {
-        errors.push(`${compositeName}: src/index.ts does not call mergeHooks()`);
+      // The v2 entry is `Plugin.define({ id, async setup(ctx) { … } })`.
+      // A file that still defines a v1 `server` is a regression back to the
+      // merged-hook-map form, even if it also mentions Plugin.define.
+      if (!/Plugin\.define\s*\(/.test(content)) {
+        errors.push(`${compositeName}: src/index.ts is not a v2 plugin entry (no Plugin.define())`);
+      } else if (!/\bsetup\s*\(/.test(content)) {
+        errors.push(`${compositeName}: src/index.ts has no setup() inside Plugin.define()`);
+      }
+      if (/\bserver\s*(?:=|:)\s*(?:async\s+)?(?:function\s*)?\(/.test(content)) {
+        errors.push(`${compositeName}: src/index.ts still defines a v1 server() entry`);
       }
       if (!/from\s+["']@sffmc\/utilities["']/.test(content)) {
         warnings.push(`${compositeName}: src/index.ts does not import from @sffmc/utilities`);
