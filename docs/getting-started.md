@@ -4,7 +4,7 @@ Take a fresh OpenCode install from zero to "ran my first workflow and saved my o
 
 ## 1. What is SFFMC?
 
-SFFMC ("Some Features From MiMo Code") is a monorepo of **5 MIT-licensed OpenCode packages** that port the productivity wins from Xiaomi's MiMo-Code fork into vanilla OpenCode 1.17.6+ - no fork required, drop them in and they install as plugins. **Two are composite packages**: `@sffmc/safety` (5 governance features: rules, watchdog, auto-max, eos-stripper, log-whitelist) and `@sffmc/memory` (FTS5 recall + opt-in checkpoint/judge/dream). **Two are standalones**: `@sffmc/runtime` (sandboxed JavaScript orchestrator - spawns sub-tasks, fans out work in parallel, pipelines multi-step tasks so you can run 200+ step jobs without losing context or stuck in loops) and `@sffmc/cognition` (parallel drafts with a judge + 18 drop-in structured-workflow skills). The fifth is the SDK `@sffmc/utilities` - a library other packages depend on, not a plugin entry itself.
+SFFMC ("Some Features From MiMo Code") is a monorepo of **5 MIT-licensed OpenCode packages** that port the productivity wins from Xiaomi's MiMo-Code fork into vanilla OpenCode 1.17.6+ - no fork required, drop them in and they install as plugins. **Two are composite packages**: `@sffmc/safety` (4 governance features: rules, watchdog, auto-max, log-whitelist) and `@sffmc/memory` (FTS5 recall + opt-in checkpoint/judge/dream). **Two are standalones**: `@sffmc/runtime` (sandboxed JavaScript orchestrator - spawns sub-tasks, fans out work in parallel, pipelines multi-step tasks so you can run 200+ step jobs without losing context or stuck in loops) and `@sffmc/cognition` (parallel drafts with a judge + 18 drop-in structured-workflow skills). The fifth is the SDK `@sffmc/utilities` - a library other packages depend on, not a plugin entry itself.
 
 ## 2. Prerequisites
 
@@ -17,9 +17,11 @@ SFFMC ("Some Features From MiMo Code") is a monorepo of **5 MIT-licensed OpenCod
 
 SFFMC is developed and tested on Linux (CachyOS / Arch-based, systemd). The plugins themselves are plain TypeScript and run anywhere Bun does.
 
+> **Safety compatibility:** native `@sffmc/safety` requires OpenCode v2. Users who need the v1 safety entry or EOS-token stripping should use the published 0.16.5 release.
+
 ## 3. Install
 
-Add the SFFMC plugin paths to your `~/.config/opencode/opencode.json` under the `plugin` key. SFFMC is a monorepo of **5 packages** - **2 composites** (`@sffmc/safety`, `@sffmc/memory`) and **3 standalones** (`@sffmc/runtime`, `@sffmc/cognition`, `@sffmc/utilities`). Each composite bundles several sub-features (e.g. rules, watchdog, auto-max, eos-stripper, log-whitelist inside `@sffmc/safety`) into a single default export. Since v0.15.0 those sub-features ship as internal sub-modules of the parent composite and are no longer individually installable; pick the composite that owns the capability you want. `@sffmc/utilities` is a shared library used by the other packages and is not loaded as a plugin itself. The recommended way to install is via the `sffmc` CLI, which adds 4 installable plugins by default (2 composites + 2 most-used standalones):
+Add the SFFMC plugin paths to your `~/.config/opencode/opencode.json` under the `plugin` key. SFFMC is a monorepo of **5 packages** - **2 composites** (`@sffmc/safety`, `@sffmc/memory`) and **3 standalones** (`@sffmc/runtime`, `@sffmc/cognition`, `@sffmc/utilities`). Each composite bundles several sub-features (e.g. rules, watchdog, auto-max, log-whitelist inside `@sffmc/safety`) into a single default export. Since v0.15.0 those sub-features ship as internal sub-modules of the parent composite and are no longer individually installable; pick the composite that owns the capability you want. `@sffmc/utilities` is a shared library used by the other packages and is not loaded as a plugin itself. The recommended way to install is via the `sffmc` CLI, which adds 4 installable plugins by default (2 composites + 2 most-used standalones):
 
 ```bash
 # macOS / Linux

@@ -2,6 +2,15 @@
 
 All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 
+## Unreleased
+
+### Changed
+
+- **@sffmc/safety: native OpenCode v2 support.** Safety now loads as one `Plugin.define({ id, setup })` plugin with four features: rules, watchdog, auto-max, and log-whitelist. Users who need the v1 entry should use the published v0.16.5 release.
+- **@sffmc/safety: fail-closed rules and explicit ask handling.** The tool-before gate evaluates the actual tool input and remains authoritative on deny. Permission evaluation sees the permission action and resources, not the original tool arguments; when that context is insufficient for a restrictive policy, the request is denied. An `ask` verdict is raised through the host permission prompt. Safety cannot guarantee a global deny ceiling if another plugin overwrites `permission.effect`.
+- **@sffmc/safety: EOS-token stripping removed in v2.** OpenCode v2 has no supported post-generation hook that can edit finished assistant text, so the stripper cannot run. Users who need it should use the published v0.16.5 release.
+- **@sffmc/safety: log-whitelist filters tool outputs; assistant-text observation is read-only.** Tool outputs are still filtered before they reach the model. The old finished-text rewrite is replaced by a `session.text.ended` observer that filters only this plugin's own logging and counting; it does not rewrite persisted assistant text.
+
 ## v0.16.5 (2026-08-22)
 
 > Patch release. **No breaking changes.** Security fix in `@sffmc/safety`: two deny

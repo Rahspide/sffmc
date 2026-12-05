@@ -81,6 +81,15 @@ export function evaluate(
     for (const rule of compiled) {
       if (rule.match.tool !== toolName) continue;
 
+      // A restrictive rule that failed to compile is kept so it can fail
+      // closed here. Dropping it during compile silently allowed the call.
+      if (rule.invalid) {
+        return {
+          action: "deny",
+          reason: `malformed rule (${rule.invalid}) — failing closed`,
+        };
+      }
+
       if (rule.commandMatch) {
         if (isBash) {
           const phase = rule.commandMatch.phase ?? "normalized";
@@ -107,13 +116,42 @@ export function evaluate(
               reason: `command matches "${rule.commandMatch.source}"`,
             };
           }
+          continue;
         }
-        continue;
+        // The rule matches this tool but its required command cannot be
+        // inspected. A restrictive rule must fail closed; an allow rule
+        // cannot be confirmed, so keep looking.
+        if (rule.action === "allow") continue;
+        return {
+          action: "deny",
+          reason: `cannot inspect command for "${toolName}" — failing closed`,
+        };
       }
 
       if (rule.match.path_outside) {
-        const candidatePaths = extractPaths(normalizedArgs);
-        const anyOutside = candidatePaths.some((p) => !isInside(projectRoot, p));
+        const scan = extractPaths(normalizedArgs);
+        // A supplied relevant path field must be well-formed. This rejects
+        // non-strings, arrays containing non-strings, and empty strings for
+        // restrictive rules. An allow rule cannot be confirmed, so it is
+        // skipped instead of being treated as a match.
+        if (scan.malformed) {
+          if (rule.action === "allow") continue;
+          return {
+            action: "deny",
+            reason: `malformed path value for "${toolName}" — failing closed`,
+          };
+        }
+        if (scan.paths.length === 0) {
+          // `bash` has no required path argument (workdir is optional), so an
+          // omitted workdir is allowed. Other tools with a restrictive path
+          // rule fail closed when the path is absent.
+          if (rule.action === "allow" || toolName === "bash") continue;
+          return {
+            action: "deny",
+            reason: `cannot inspect path for "${toolName}" — failing closed`,
+          };
+        }
+        const anyOutside = scan.paths.some((p) => !isInside(projectRoot, p));
         if (anyOutside) {
           return {
             action: rule.action,
@@ -149,21 +187,41 @@ function isRules(input: CompiledRule[] | Rules): input is Rules {
   return !Array.isArray(input) && v.is(v.object({}), input) && "rules" in input;
 }
 
-function extractPaths(args: ToolArgs | undefined): string[] {
-  const paths: string[] = [];
-  if (!args || !v.is(v.object({}), args)) return paths;
+interface PathScan {
+  paths: string[];
+  malformed: boolean;
+}
 
+function extractPaths(args: ToolArgs | undefined): PathScan {
+  const paths: string[] = [];
+  if (!args || !v.is(v.object({}), args)) return { paths, malformed: false };
+
+  let malformed = false;
   const pathKeys: (keyof ToolArgs)[] = ["filePath", "path", "paths", "from", "to", "workdir"];
   for (const pathKey of pathKeys) {
     const argValue = args[pathKey];
-    if (v.is(v.string(), argValue)) paths.push(argValue);
-    if (Array.isArray(argValue)) {
+    if (argValue === undefined) continue;
+
+    // Declared shape: `paths` is string | string[]; every other path field
+    // is a single string. Anything else supplied is malformed.
+    if (pathKey === "paths" && Array.isArray(argValue)) {
       for (const pathItem of argValue) {
-        if (v.is(v.string(), pathItem)) paths.push(pathItem);
+        if (!v.is(v.string(), pathItem) || pathItem.trim().length === 0) {
+          malformed = true;
+          break;
+        }
+        paths.push(pathItem);
       }
+      continue;
     }
+
+    if (!v.is(v.string(), argValue) || argValue.trim().length === 0) {
+      malformed = true;
+      continue;
+    }
+    paths.push(argValue);
   }
-  return paths;
+  return { paths, malformed };
 }
 
 function isInside(root: string, target: string): boolean {

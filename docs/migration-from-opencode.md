@@ -8,7 +8,7 @@ OpenCode, MiMo-Code, and SFFMC all share the same engine:
 
 - **Agent loop** - user prompt → tool calls → response → repeat
 - **TUI** - terminal-based interface with session management
-- **Plugin system** - OpenCode hooks (`tool.execute.before`, `experimental.chat.messages.transform`, `permission.ask`)
+- **Plugin system** - native `@sffmc/safety` uses OpenCode v2 hooks (`tool`, `permission`, `session`, `event`). The other SFFMC packages still expose legacy v1 surfaces and are outside this migration scope.
 - **Providers** - Anthropic, OpenAI, Google, DeepSeek, and any OpenAI-compatible
   custom API endpoint
 - **MCP servers** - same protocol, same JSON-RPC transport
@@ -23,12 +23,12 @@ If you know one, you know all three. The differences are in what gets injected i
 | **Memory** | No | Built-in (hardcoded) | Plugin (`@sffmc/memory`) |
 | **Rules** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
 | **Watchdog** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
-| **Max Mode** | No | Built-in (hardcoded) | Plugin (`@sffmc/cognition`) |
+| **Max Mode** | No | Built-in (hardcoded) | Legacy `@sffmc/cognition` surface; native v2 `/max` ownership not confirmed |
 | **Auto-Max triggers** | No | Built-in (hardcoded) | Plugin (`@sffmc/safety`) |
 | **Dynamic Workflow** | No | Built-in (hardcoded) | Plugin (`@sffmc/runtime`) |
 | **Verify skill** | No | Built-in (hardcoded) | Plugin (`@sffmc/cognition`) |
 | **Compose pack** | No | Built-in (hardcoded) | Plugin (`@sffmc/cognition`) |
-| **EOS token stripping** | No | PR #603 (pending) | Plugin (`@sffmc/safety`) |
+| **EOS token stripping** | No | PR #603 (pending) | Removed in v2; use published v0.16.5 |
 | **Log whitelist** | No | PR #604 (pending) | Plugin (`@sffmc/safety`) |
 
 MiMo-Code built these features directly into the fork - they're always on, always consuming resources. SFFMC ships them as **plugins** - you enable only what you need.
@@ -64,7 +64,7 @@ bun install
 #   "enabled": true
 # },
 # {
-#   "file": "~/.sffmc/plugins/sffmc/packages/safety/src/rules/index.ts",
+#   "file": "~/.sffmc/plugins/sffmc/packages/safety/src/index.ts",
 #   "enabled": true
 # }
 
@@ -153,31 +153,15 @@ cp ~/.local/share/mimo/mimo.db ~/.local/share/opencode/opencode.db
 # 4. Install SFFMC plugins (see "OpenCode → SFFMC" above)
 ```
 
-**What you keep**: Memory (starts fresh in SFFMC - MiMo-Code's memory format is different), Rules (SFFMC rules are YAML, customizable), Max Mode (`/max` command), all 7 built-in workflows (`deep-research`, `plan`, `tdd`, `refactor`, `security-audit`, `doc-gen`, `lib-migrate`). All shipped in v0.16.0.
+**What you keep**: Memory (starts fresh in SFFMC - MiMo-Code's memory format is different), Rules (SFFMC rules are YAML, customizable), Max Mode (legacy `/max` command surface; ownership is not confirmed in the v2 path), all 7 built-in workflows (`deep-research`, `plan`, `tdd`, `refactor`, `security-audit`, `doc-gen`, `lib-migrate`). All shipped in v0.16.0.
 
-## The 5 Issues to Know (Round 6 Must-Adds)
+## The 5 Issues to Know
 
-Based on research of OpenCode community issues (5+ per day as of June 2026).
-
-### 1. EOS Token Stripping for Local Models
+### 1. EOS Token Stripping (Published v0.16.5 Only)
 
 **Problem**: Some local models (Ollama, vLLM, oMLX) emit end-of-sequence tokens mid-stream - `</s>`, `<|endoftext|>`, `<|im_end|>`, etc. When the agent sees these tokens, it interprets them as "conversation finished" and exits the loop after a single tool call. Your long-running task fails quickly.
 
-**What SFFMC does**: EOS stripper plugin sits on `experimental.text.complete` and strips 10 known EOS token patterns from the end of model output before the agent loop sees them. See `packages/safety/src/eos-stripper/patterns.ts:DEFAULT_EOS_PATTERNS` for the canonical list.
-
-```
-# EOS tokens we strip (matches DEFAULT_EOS_PATTERNS):
-</s>
-<|endoftext|>
-<|im_end|>
-<|eot_id|>
-<|end|>
-<|end_of_turn|>
-<|endofmessage|>
-<|return|>
-[/INST]
-<end_of_utterance>
-```
+**What SFFMC does**: The published v0.16.5 release strips 10 known EOS token patterns from finished model output before the agent loop sees them. The v2 plugin does not: OpenCode v2 has no supported post-generation hook that can edit finished assistant text, so there is no safe implementation. Users who rely on it should use v0.16.5.
 
 ### 2. Debounce Tool Calls
 
@@ -191,11 +175,11 @@ Based on research of OpenCode community issues (5+ per day as of June 2026).
 
 **What SFFMC does** (advisory): Memory thresholds calibrated for 200K context (20/45/70% instead of 40/80%). Compaction triggers earlier, preserving more context for long tasks. PR #609 provides the baseline calibration.
 
-### 4. Small Log Entries (Permission Log Spam)
+### 4. Small Log Entries (Tool Output Spam)
 
-**Problem**: OpenCode's permission system logs every ask/deny decision verbatim. 12 GB of log files in 30 days from `permission.ask` spam. Debugging becomes slow because the actual error is buried in 400 MB of identical "user agreed" entries.
+**Problem**: Tool results can be hundreds of lines of repetitive output. They crowd the context window and hide the lines that matter.
 
-**What SFFMC does**: Rules log whitelist - logs only deny decisions and unexpected states. Allow decisions are silent. Ask decisions are batched. PR #604 from MiMo-Code provides the whitelist approach.
+**What SFFMC does**: Log-whitelist filters tool output before it reaches the model and caps retained lines. A `session.text.ended` observer filters only the plugin's own logging and counting; it does not rewrite persisted assistant text. The published v0.16.5 release also filtered finished assistant text.
 
 ### 5. OpenCode-Migration Guide
 
@@ -207,12 +191,12 @@ Based on research of OpenCode community issues (5+ per day as of June 2026).
 
 ### Plugin Slot Conflicts
 
-SFFMC plugins use standard OpenCode hooks (`tool.execute.before`, `permission.ask`, `experimental.chat.messages.transform`). If you already have a plugin on the same hook, they stack in load order. Rules:
-- `tool.execute.before` - all plugins fire in sequence. If any throws, the tool is blocked. Safe to stack.
-- `permission.ask` - last plugin to set `status.status` wins. Order matters.
-- `experimental.chat.messages.transform` - each plugin transforms the output of the previous. Order matters.
+Native `@sffmc/safety` registers on OpenCode v2 hooks (`tool`, `permission`, `session`, `event`). Other SFFMC packages still use legacy v1 hook surfaces and are outside this migration scope. If you already have a plugin on the same surface, they stack in load order. Rules:
+- `tool` before-hook - all plugins fire in sequence. If any throws, the tool is blocked. Safe to stack.
+- `permission` evaluation - later plugins can overwrite an earlier deny via `permission.effect`. For permission-only actions, safety cannot guarantee a global deny ceiling; its tool-before deny remains independent.
+- `session` context hook - each plugin transforms the output of the previous. Order matters.
 
-**Fix**: Put SFFMC plugins first in `plugin[]` array. Memory should load before DCP.
+**Fix**: The tool-before deny blocks regardless of later permission effects. For permission-only actions, safety cannot prevent a later plugin from overwriting `permission.effect`, so audit those hooks. Legacy packages keep their existing v1 ordering.
 
 ### Hook Ordering
 
@@ -220,7 +204,7 @@ SFFMC plugins use standard OpenCode hooks (`tool.execute.before`, `permission.as
 # Recommended order in opencode.json plugin[]:
 
 1. @sffmc/memory       (messages.transform - recon injection)
-2. @sffmc/safety        (tool.execute.before - safety gate)
+2. @sffmc/safety        (tool-before gate + permission evaluate)
 3. DCP                  (messages.transform - compaction)
 4. Your plugins         (other hooks)
 ```
@@ -293,12 +277,11 @@ sqlite3 ~/.local/share/sffmc/memory/index.sqlite "SELECT count(*) FROM memory_en
 
 cd ~/.sffmc/plugins/sffmc
 bun test
-# Should show: 1130 tests, 0 failures (74 files)
+# Should pass
 ```
 
 ## References
 
-- [MiMo-Code PR #603](https://github.com/XiaomiMiMo/MiMo-Code/pull/603) - EOS token stripping patterns
 - [MiMo-Code PR #604](https://github.com/XiaomiMiMo/MiMo-Code/pull/604) - permission log whitelist
 - [MiMo-Code PR #609](https://github.com/XiaomiMiMo/MiMo-Code/pull/609) - 200K context calibration
 - [MiMo-Code issue #472](https://github.com/XiaomiMiMo/MiMo-Code/issues/472) - voice control contradiction (do not claim)

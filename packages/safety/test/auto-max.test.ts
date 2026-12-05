@@ -1,5 +1,6 @@
-import { describe, it, expect, spyOn, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, jest, beforeAll, afterAll } from "bun:test";
 import * as v from "valibot";
+import type { ToolAfterEvent, ToolErrorLike, ToolResultLike } from "./_fake-v2-ctx.ts";
 import {
   createSessionState,
   recordFailure,
@@ -9,12 +10,9 @@ import {
   resetSession,
   type AutoMaxConfig,
 } from "../src/auto-max/coordinator.ts";
-import { mkdirSync, writeFileSync, unlinkSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { resolve } from "path";
-
-const testConfigDir = resolve(homedir(), ".config/SFFMC");
-const testConfigPath = resolve(testConfigDir, "auto-max.yaml");
 
 const defaultConfig: AutoMaxConfig = {
   enabled: true,
@@ -221,306 +219,278 @@ describe("coordinator", () => {
   });
 });
 
-describe("Plugin entry", () => {
+
+// ---------------------------------------------------------------------------
+// Native V2 registration + behavioural contracts
+// ---------------------------------------------------------------------------
+
+const nativeConfigDir = resolve(homedir(), ".config/SFFMC");
+const nativeConfigPath = resolve(nativeConfigDir, "auto-max.yaml");
+
+function removeAutoMaxConfig(): void {
+  if (existsSync(nativeConfigPath)) unlinkSync(nativeConfigPath);
+}
+
+async function withAutoMax<T>(
+  fn: (fake: import("./_fake-v2-ctx.ts").FakeV2Context) => Promise<T>,
+): Promise<T> {
+  const { registerAutoMax } = await import("../src/auto-max/index.ts");
+  const { createFakeV2Context } = await import("./_fake-v2-ctx.ts");
+  const fake = createFakeV2Context({ directory: "/tmp/test-project" });
+  await registerAutoMax(fake.ctx, fake.signal);
+  try {
+    return await fn(fake);
+  } finally {
+    fake.abort();
+  }
+}
+
+function completed(result: ToolResultLike, sid: string): ToolAfterEvent {
+  return {
+    tool: "bash",
+    sessionID: sid,
+    agent: "build",
+    messageID: `${sid}-message`,
+    id: `${sid}-call`,
+    codemode: false,
+    input: { command: "run" },
+    status: "completed",
+    result,
+  };
+}
+
+function failed(sid: string, error: ToolErrorLike = { _tag: "Tool.Error", name: "Tool.Error", message: "unknown" }): ToolAfterEvent {
+  return {
+    tool: "bash",
+    sessionID: sid,
+    agent: "build",
+    messageID: `${sid}-message`,
+    id: `${sid}-call`,
+    codemode: false,
+    input: { command: "run" },
+    status: "error",
+    error,
+  };
+}
+
+async function autoMaxContext(fake: import("./_fake-v2-ctx.ts").FakeV2Context, sid: string) {
+  const { makeSessionContext } = await import("./_fake-v2-ctx.ts");
+  const context = makeSessionContext(sid);
+  await fake.runSessionContext(context);
+  return context;
+}
+
+async function driveFailures(
+  fake: import("./_fake-v2-ctx.ts").FakeV2Context,
+  sid: string,
+  count: number,
+  result: ToolResultLike = { output: "ENOENT: no such file" },
+) {
+  for (let i = 0; i < count; i++) {
+    await fake.runToolAfter(completed(result, sid));
+  }
+}
+
+describe("Native auto-max registration", () => {
+  beforeAll(removeAutoMaxConfig);
+  afterAll(removeAutoMaxConfig);
+
+  it("registers execute.after, session.context and session.prompt only", async () => {
+    await withAutoMax(async (fake) => {
+      const names = fake.registeredNames();
+      expect(names.tool).toContain("execute.after");
+      expect(names.session).toContain("context");
+      expect(names.session).toContain("prompt");
+      expect(names.tool).not.toContain("command.execute.before");
+      expect(names.session).not.toContain("command.execute.before");
+      expect(fake.subscribeRecords[0]?.types).toContain("session.created");
+    });
+  });
+});
+
+describe("Native auto-max disabled config", () => {
   beforeAll(() => {
-    // Clean up stale config from any previous dryRun test run
-    try {
-      unlinkSync(testConfigPath);
-    } catch {}
+    mkdirSync(nativeConfigDir, { recursive: true });
+    writeFileSync(nativeConfigPath, "enabled: false\n");
   });
+  afterAll(removeAutoMaxConfig);
 
-  it("exports default object with id and server function", async () => {
-    const mod = await import("../src/auto-max/index");
-    expect(mod.default).toBeDefined();
-    expect(mod.default.id).toBe("@sffmc/safety");
-    expect(v.is(v.function_(), mod.default.server)).toBe(true);
-  });
-
-  it("server returns expected hooks", async () => {
-    const mod = await import("../src/auto-max/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("is a no-op for errors, resets and context when disabled", async () => {
+    await withAutoMax(async (fake) => {
+      const { makeSessionPrompt } = await import("./_fake-v2-ctx.ts");
+      const sid = "native-disabled";
+      await driveFailures(fake, sid, 6);
+      await fake.runSessionPrompt(makeSessionPrompt(sid, "/max"));
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+      expect(context.system[0].text).toBe("base system");
     });
-    expect(v.is(v.function_(), hooks.event)).toBe(true)
-    expect(v.is(v.function_(), hooks["tool.execute.after"])).toBe(true)
-    expect(v.is(v.function_(), hooks["command.execute.before"])).toBe(true)
-    expect(v.is(v.function_(), hooks["experimental.chat.system.transform"])).toBe(true)
   });
+});
 
-  it("event resets session on session.created", async () => {
-    const mod = await import("../src/auto-max/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+describe("Native auto-max instruction contract", () => {
+  beforeAll(removeAutoMaxConfig);
+  afterAll(removeAutoMaxConfig);
+
+  it("adds the escalation instruction exactly once after the threshold", async () => {
+    await withAutoMax(async (fake) => {
+      const sid = "native-trigger";
+      await driveFailures(fake, sid, 3);
+
+      const first = await autoMaxContext(fake, sid);
+      expect(first.system).toHaveLength(2);
+      expect(first.system[1].text).toContain("AUTO-MAX TRIGGERED");
+      expect(first.system[1].text).toContain("bash:ENOENT");
+
+      const second = await autoMaxContext(fake, sid);
+      expect(second.system).toHaveLength(1);
     });
-
-    await hooks.event!({ event: "session.created", sessionID: "new-session" });
   });
 
-  it("tool.execute.after is no-op when disabled", async () => {
-    // Default config has enabled:true, so we test with a hook that accepts
-    // the result normally — failures should increment
-    const mod = await import("../src/auto-max/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("counts explicit status:error with an unknown message", async () => {
+    await withAutoMax(async (fake) => {
+      const sid = "native-explicit";
+      for (let i = 0; i < 3; i++) await fake.runToolAfter(failed(sid));
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+      expect(context.system[1].text).toContain("AUTO-MAX TRIGGERED");
     });
-
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s1", callID: "c1" },
-      { output: "ENOENT: no such file" },
-    );
   });
 
-  it("tool.execute.after resets on success", async () => {
-    const mod = await import("../src/auto-max/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("recognises metadata error flags and object output codes", async () => {
+    await withAutoMax(async (fake) => {
+      const metadata = "native-metadata";
+      await driveFailures(fake, metadata, 3, { metadata: { error: true } });
+      const metadataContext = await autoMaxContext(fake, metadata);
+      expect(metadataContext.system).toHaveLength(2);
+
+      const code = "native-code";
+      await driveFailures(fake, code, 3, { output: { code: "ERR_TIMEOUT" } });
+      const codeContext = await autoMaxContext(fake, code);
+      expect(codeContext.system).toHaveLength(2);
+      expect(codeContext.system[1].text).toContain("bash:ERR_TIMEOUT");
     });
-
-    // Fail once
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s2", callID: "c1" },
-      { output: "ENOENT: no such file" },
-    );
-
-    // Succeed with same tool — should reset
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s2", callID: "c2" },
-      { output: "success" },
-    );
   });
 
-  it("triggers max mode after threshold failures", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "s3";
-
-    // 3 failures
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: sid, callID: "c1" },
-      { output: "ENOENT: no such file" },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: sid, callID: "c2" },
-      { output: "ENOENT: no such file" },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: sid, callID: "c3" },
-      { output: "ENOENT: no such file" },
-    );
-
-    // Trigger now lives in per-instance PluginState (Map<sessionID, AutoMaxTrigger>).
-    // Observable side-effect: system.transform injects the AUTO-MAX fragment
-    // and renders tool:errorType into the message.
-    const data = { system: ["existing"] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data,
-    );
-    expect(data.system.length).toBe(2);
-    expect(data.system[1]).toContain("AUTO-MAX TRIGGERED");
-    expect(data.system[1]).toContain("bash:ENOENT");
+  it("structured successful output resets the consecutive counter", async () => {
+    await withAutoMax(async (fake) => {
+      const sid = "native-structured-success";
+      await driveFailures(fake, sid, 2);
+      await fake.runToolAfter(completed({ output: { result: "all good", status: 0 } }, sid));
+      await driveFailures(fake, sid, 2);
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+    });
   });
 
-  it("injects auto-max trigger message into system transform", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
+  it("consumes the instruction even when the context system array starts empty", async () => {
+    await withAutoMax(async (fake) => {
+      const { makeSessionContext } = await import("./_fake-v2-ctx.ts");
+      const sid = "native-empty-system";
+      await driveFailures(fake, sid, 3);
 
-    // Drive 3 failures for session s4 to populate per-instance PluginState
-    // (formerly set via ctx._autoMaxTrigger side-channel — refactored to Map).
-    const sid = "s4";
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
+      const first = makeSessionContext(sid);
+      first.system.length = 0;
+      await fake.runSessionContext(first);
+      expect(first.system).toHaveLength(1);
 
-    const data = { system: ["existing system prompt"] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data,
-    );
-
-    expect(data.system.length).toBe(2);
-    expect(data.system[1]).toContain("AUTO-MAX TRIGGERED");
-    expect(data.system[1]).toContain("bash:ENOENT");
-
-    // Trigger is one-shot — second transform for same sessionID must NOT
-    // re-inject (state was deleted on first read).
-    const data2 = { system: ["existing 2"] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data2,
-    );
-    expect(data2.system.length).toBe(1);
+      const second = makeSessionContext(sid);
+      second.system.length = 0;
+      await fake.runSessionContext(second);
+      expect(second.system).toHaveLength(0);
+    });
   });
 
-  it("system transform does nothing without trigger", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const data = { system: ["existing system prompt"] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: "s5" },
-      data,
-    );
-
-    expect(data.system.length).toBe(1);
+  it("success resets the consecutive counter", async () => {
+    await withAutoMax(async (fake) => {
+      const sid = "native-success-reset";
+      await driveFailures(fake, sid, 2);
+      await fake.runToolAfter(completed({ output: "ok" }, sid));
+      await driveFailures(fake, sid, 2);
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+    });
   });
 
-  it("trigger message includes tool:errorType notation", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    // Drive 3 failures with grep tool / ETIMEDOUT error
-    const sid = "s6";
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "grep", sessionID: sid, callID: `c${i}` },
-        { output: "ETIMEDOUT: connection timed out" },
-      );
-    }
-
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data,
-    );
-
-    expect(data.system.length).toBe(1);
-    expect(data.system[0]).toContain("grep:ETIMEDOUT");
-    expect(data.system[0]).toContain("3 consecutive times");
+  it("session.created resets counters so below-threshold errors add no instruction", async () => {
+    await withAutoMax(async (fake) => {
+      const sid = "native-session-reset";
+      await driveFailures(fake, sid, 2);
+      await fake.emit({
+        id: "e1",
+        created: 1,
+        type: "session.created",
+        durable: { aggregateID: sid, seq: 1, version: 1 },
+        data: { sessionID: sid, projectID: "p", location: {}, slug: sid, version: "1" },
+      });
+      await driveFailures(fake, sid, 2);
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+    });
   });
 
-  it("trigger is cleaned up even on empty system array", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
+  it("admits /max through session.prompt, preserves its text and re-arms the trigger", async () => {
+    await withAutoMax(async (fake) => {
+      const { makeSessionPrompt } = await import("./_fake-v2-ctx.ts");
+      const sid = "native-max";
+      await driveFailures(fake, sid, 3);
+      await autoMaxContext(fake, sid);
 
-    // Drive 3 failures for session s7 to populate per-instance PluginState
-    const sid = "s7";
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
+      const prompt = makeSessionPrompt(sid, "/max");
+      await fake.runSessionPrompt(prompt);
+      expect(prompt.prompt.text).toBe("/max");
 
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data,
-    );
-
-    // Trigger is consumed even if data.system was empty before — verify by
-    // calling transform again and confirming no second injection.
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data2 = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data2,
-    );
-    expect(data2.system.length).toBe(0);
+      await driveFailures(fake, sid, 3);
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+      expect(context.system[1].text).toContain("AUTO-MAX TRIGGERED");
+    });
   });
 
-  it("tool.execute.after detects errors in object metadata with error flag", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
+  it("/max reset <sessionID> re-arms a different session", async () => {
+    await withAutoMax(async (fake) => {
+      const { makeSessionPrompt } = await import("./_fake-v2-ctx.ts");
+      const sid = "native-max-target";
+      await driveFailures(fake, sid, 3);
+      await autoMaxContext(fake, sid);
 
-    // Error via metadata.error flag should be detected
-    const sid = "s8";
-    await hooks["tool.execute.after"]!(
-      { tool: "read", sessionID: sid, callID: "c1" },
-      { metadata: { error: true } },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "read", sessionID: sid, callID: "c2" },
-      { metadata: { error: true } },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "read", sessionID: sid, callID: "c3" },
-      { metadata: { error: true } },
-    );
+      await fake.runSessionPrompt(makeSessionPrompt("other-session", `/max reset ${sid}`));
 
-    // Observable: system.transform renders the AUTO-MAX fragment with the
-    // tool that triggered it
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data);
-    expect(data.system.length).toBe(1);
-    expect(data.system[0]).toContain("AUTO-MAX TRIGGERED");
-    expect(data.system[0]).toContain("read:");
+      await driveFailures(fake, sid, 3);
+      const context = await autoMaxContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+    });
   });
 
-  it("tool.execute.after detects errors via output object code property", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
+  it("cap=1/session suppresses a second instruction until a reset", async () => {
+    await withAutoMax(async (fake) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const sid = "native-cap";
+        await driveFailures(fake, sid, 3);
+        const first = await autoMaxContext(fake, sid);
+        expect(first.system).toHaveLength(2);
 
-    // Object output with metadata.error flag triggers error detection;
-    // extractErrorType then reads the code property from the object
-    const sid = "s9";
-    await hooks["tool.execute.after"]!(
-      { tool: "glob", sessionID: sid, callID: "c1" },
-      { output: { code: "ENOENT", message: "not found" }, metadata: { error: true } },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "glob", sessionID: sid, callID: "c2" },
-      { output: { code: "ENOENT", message: "not found" }, metadata: { error: true } },
-    );
-    await hooks["tool.execute.after"]!(
-      { tool: "glob", sessionID: sid, callID: "c3" },
-      { output: { code: "ENOENT", message: "not found" }, metadata: { error: true } },
-    );
+        await driveFailures(fake, sid, 6);
+        const second = await autoMaxContext(fake, sid);
+        expect(second.system).toHaveLength(1);
 
-    // Observable: trigger rendered into AUTO-MAX fragment includes tool:errorType
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data);
-    expect(data.system.length).toBe(1);
-    expect(data.system[0]).toContain("glob:ENOENT");
+        const logged = warnSpy.mock.calls
+          .flat()
+          .filter((value) => v.is(v.string(), value))
+          .join(" ");
+        expect(logged).toContain("cap reached");
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
   });
-
-  // ── dryRun mode ──────────────────────────────────────────
 
   describe("dryRun mode", () => {
     beforeAll(() => {
-      mkdirSync(testConfigDir, { recursive: true });
+      mkdirSync(nativeConfigDir, { recursive: true });
       writeFileSync(
-        testConfigPath,
+        nativeConfigPath,
         [
           "dryRun: true",
           "enabled: true",
@@ -532,251 +502,26 @@ describe("Plugin entry", () => {
         ].join("\n"),
       );
     });
+    afterAll(removeAutoMaxConfig);
 
-    afterAll(() => {
-      try {
-        unlinkSync(testConfigPath);
-      } catch {}
+    it("dryRun=true does not inject an instruction and logs would trigger", async () => {
+      await withAutoMax(async (fake) => {
+        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const sid = "native-dry";
+          await driveFailures(fake, sid, 3);
+          const context = await autoMaxContext(fake, sid);
+          expect(context.system).toHaveLength(1);
+
+          const logged = warnSpy.mock.calls
+            .flat()
+            .filter((value) => v.is(v.string(), value))
+            .join(" ");
+          expect(logged).toContain("would trigger");
+        } finally {
+          warnSpy.mockRestore();
+        }
+      });
     });
-
-    it("dryRun=true does not inject escalation fragment", async () => {
-      const mod = await import("../src/auto-max/index");
-      const ctx = {
-        projectRoot: "/tmp/test-project",
-        config: {},
-      };
-      const hooks = await mod.default.server(ctx);
-
-      const sid = "dry-1";
-      for (let i = 0; i < 3; i++) {
-        await hooks["tool.execute.after"]!(
-          { tool: "bash", sessionID: sid, callID: `c${i}` },
-          { output: "ENOENT: no such file" },
-        );
-      }
-
-      // Observable: dryRun must NOT populate the per-instance trigger
-      // (state._autoMaxTrigger stays empty → transform adds nothing)
-      const data = { system: ["existing"] };
-      await hooks["experimental.chat.system.transform"]!(
-        { sessionID: sid },
-        data,
-      );
-      expect(data.system.length).toBe(1);
-    });
-
-    it("dryRun=true logs 'would trigger' message", async () => {
-      const mod = await import("../src/auto-max/index");
-      const ctx = {
-        projectRoot: "/tmp/test-project",
-        config: {},
-      };
-      const hooks = await mod.default.server(ctx);
-
-      const warnSpy = spyOn(console, "warn");
-      const sid = "dry-2";
-      for (let i = 0; i < 3; i++) {
-        await hooks["tool.execute.after"]!(
-          { tool: "bash", sessionID: sid, callID: `c${i}` },
-          { output: "ENOENT: no such file" },
-        );
-      }
-
-      const calls = warnSpy.mock.calls.filter(
-        (c: unknown[]) =>
-          // SAFETY: narrowed by v.is(v.string()) on the line below
-          (v.is(v.string(), c[0]) && c[0].includes("would trigger")) ||
-          // SAFETY: narrowed by v.is(v.string()) on the line below
-          (v.is(v.string(), c[1]) && c[1].includes("would trigger")),
-      );
-      expect(calls.length).toBeGreaterThan(0);
-      warnSpy.mockRestore();
-    });
-  });
-
-  // ── /max escape hatch ─────────────────────────────────────
-
-  it("/max command resets session counters", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "escape-1";
-
-    // Trigger first time
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c${i}` },
-        { output: "ENOENT: error" },
-      );
-    }
-    // Consume trigger via system.transform — observable proof of first trigger
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data1 = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data1);
-    expect(data1.system.length).toBe(1);
-    expect(data1.system[0]).toContain("AUTO-MAX TRIGGERED");
-
-    // Reset via /max
-    await hooks["command.execute.before"]!({
-      command: "/max",
-      sessionID: sid,
-    });
-
-    // Should be able to trigger again after reset
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `d${i}` },
-        { output: "ENOENT: error" },
-      );
-    }
-    // Second trigger must also fire — proves the reset took effect
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data2 = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data2);
-    expect(data2.system.length).toBe(1);
-    expect(data2.system[0]).toContain("AUTO-MAX TRIGGERED");
-  });
-
-  it("/max reset clears counters for specified session", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "escape-2";
-
-    // Build up 3 failures
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c${i}` },
-        { output: "ENOENT: error" },
-      );
-    }
-    // Consume first trigger
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data1 = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data1);
-    expect(data1.system.length).toBe(1);
-
-    // Reset via /max reset <sessionID>
-    await hooks["command.execute.before"]!({
-      command: `/max reset ${sid}`,
-      sessionID: "different-session",
-    });
-
-    // Counters cleared — should trigger again
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `d${i}` },
-        { output: "ENOENT: error" },
-      );
-    }
-    // Second trigger must fire — proves reset targeted the right session
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data2 = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data2);
-    expect(data2.system.length).toBe(1);
-  });
-
-  // ── object output error detection ─────────────────────────
-
-  it("detects object output with .error field as failure", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "obj-err-1";
-    // Object with .name field — extractErrorType (shared/errors.ts) handles
-    // o.code/o.name. .error-only objects are treated as success (see next
-    // test); the legacy "object:<msg>" prefix was YAGNI scaffolding.
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "grep", sessionID: sid, callID: `c${i}` },
-        { output: { name: "something went wrong" } },
-      );
-    }
-
-    // Observable: errorType renders as "<name>" in the fragment
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data);
-    expect(data.system.length).toBe(1);
-    expect(data.system[0]).toContain("grep:something went wrong");
-  });
-
-  it("detects object output with .code field (no object: prefix)", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "obj-err-2";
-    // Object with .code field, no metadata.error flag.
-    // extractErrorType reads o.code directly — no special "object:" prefix.
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "glob", sessionID: sid, callID: `c${i}` },
-        { output: { code: "ERR_TIMEOUT" } },
-      );
-    }
-
-    // Observable: errorType renders as "ERR_TIMEOUT" (no prefix)
-    // SAFETY: test mock — empty array cast to string[] for system.transform signature
-    const data = { system: [] as string[] };
-    await hooks["experimental.chat.system.transform"]!({ sessionID: sid }, data);
-    expect(data.system.length).toBe(1);
-    expect(data.system[0]).toContain("glob:ERR_TIMEOUT");
-  });
-
-  it("object output without error/code is treated as success", async () => {
-    const mod = await import("../src/auto-max/index");
-    const ctx = {
-      projectRoot: "/tmp/test-project",
-      config: {},
-    };
-    const hooks = await mod.default.server(ctx);
-
-    const sid = "obj-ok";
-    // Build 2 failures via string errors, then pass an object without error/code
-    for (let i = 0; i < 2; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
-
-    // Object without error/code fields — should be treated as success, reset counters
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: sid, callID: "c-ok" },
-      { output: { result: "all good", status: 0 } },
-    );
-
-    // After reset, 3 more failures needed to trigger
-    for (let i = 0; i < 2; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `d${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
-
-    // Only 2 failures after reset — should not trigger yet
-    // (Observable: no AUTO-MAX fragment injected into system transform)
-    const data = { system: ["existing"] };
-    await hooks["experimental.chat.system.transform"]!(
-      { sessionID: sid },
-      data,
-    );
-    expect(data.system.length).toBe(1);
   });
 });

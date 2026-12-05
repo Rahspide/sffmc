@@ -5,7 +5,9 @@
   "type": "module",
   "main": "src/index.ts",
   "dependencies": {
+    "@opencode/plugin": "2.4.5",
     "@sffmc/utilities": "workspace:*",
+    "safe-regex": "^2.1.1",
     "valibot": "^1.4.2",
     "yaml": "^2.5.0"
   },
@@ -40,7 +42,7 @@
   },
   "role": "safety",
   "composes": [],
-  "description": "Safety composite — composes watchdog, rules, auto-max, eos-stripper, log-whitelist",
+  "description": "Safety composite — composes watchdog, rules, auto-max, log-whitelist",
   "files": [
     "LICENSE",
     "README.md",

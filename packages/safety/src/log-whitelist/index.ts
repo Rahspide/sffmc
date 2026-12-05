@@ -1,9 +1,12 @@
 import { filterLines } from "./filter";
-import { loadConfig, type PluginContext, createLogger } from "@sffmc/utilities";
+import { loadConfig, createLogger } from "@sffmc/utilities";
 import safeRegex from "safe-regex";
 import * as v from "valibot";
+import type { SafetyContext } from "../tool-result";
 
 const log = createLogger("log-whitelist");
+
+const SESSION_TEXT_ENDED = "session.text.ended";
 
 interface LogWhitelistConfig {
   whitelist: string[];
@@ -33,7 +36,7 @@ export function compilePatterns(patterns: string[]): RegExp[] {
     if (pattern.length === 0) continue;
     // Reject ReDoS-prone patterns before compiling — user YAML may supply
     // catastrophically-backtracking expressions like `^(a+)+$` that would
-    // hang every tool.execute.after / experimental.text.complete hook.
+    // hang every execute.after hook.
     if (!safeRegex(pattern)) {
       log.warn("unsafe regex pattern (rejected to prevent ReDoS):", pattern);
       continue;
@@ -57,7 +60,6 @@ interface PluginState {
   totalFiltered: number;
 }
 
-export const id = "@sffmc/safety"
 /**
  * Apply whitelist/blacklist filtering to multi-line content.
  * Returns filtered output and dropped count if lines were removed, or null if no changes.
@@ -86,8 +88,14 @@ function applyFilter(
   return null;
 }
 
-export const server = async (_ctx: PluginContext) => {
-  const config = await loadConfig<LogWhitelistConfig>("log-whitelist", defaultConfig);
+export async function registerLogWhitelist(
+  ctx: SafetyContext,
+  signal: AbortSignal,
+): Promise<void> {
+  const config = await loadConfig<LogWhitelistConfig>(
+    "log-whitelist",
+    defaultConfig,
+  );
 
   const state: PluginState = {
     config,
@@ -97,35 +105,82 @@ export const server = async (_ctx: PluginContext) => {
     totalFiltered: 0,
   };
 
-  return {
-    "tool.execute.after": async (
-      _toolCtx: { tool: string; sessionID: string; callID: string },
-      result: { title?: string; output?: unknown; metadata?: unknown },
-    ) => {
-      if (state.whitelist.length === 0) return;
+  // Registered after auto-max and watchdog, so both classify the original
+  // result before this rewrite runs. Auto-max runs first because watchdog's
+  // recovery prefix would otherwise look like a new completed failure.
+  await ctx.tool.hook("execute.after", (event) => {
+    if (event.status !== "completed") return;
+    if (state.whitelist.length === 0) return;
 
-      // Only filter string output
-      if (!v.is(v.string(), result.output)) return;
+    const result = event.result;
+    let changed = false;
+    let nextOutput = result.output;
+    let nextContent = result.content;
 
-      const outcome = applyFilter(state, result.output);
+    // String output (legacy path) and string content can be rewritten.
+    if (v.is(v.string(), nextOutput)) {
+      const outcome = applyFilter(state, nextOutput);
       if (outcome) {
-        result.output = outcome.filtered;
+        nextOutput = outcome.filtered;
+        changed = true;
       }
-    },
-
-    "experimental.text.complete": async (
-      _msgCtx: { sessionID: string; messageID: string; partID: string },
-      data: { text: string },
-    ) => {
-      if (state.whitelist.length === 0) return data;
-
-      const outcome = applyFilter(state, data.text);
+    }
+    if (v.is(v.string(), nextContent)) {
+      const outcome = applyFilter(state, nextContent);
       if (outcome) {
-        data.text = outcome.filtered;
+        nextContent = outcome.filtered;
+        changed = true;
       }
-      return data;
-    },
-  };
-};
+    } else if (Array.isArray(nextContent)) {
+      // Rewrite text blocks only; file attachments and other blocks pass through.
+      let contentChanged = false;
+      const mapped = nextContent.map((block) => {
+        if (block.type !== "text" || !v.is(v.string(), block.text)) {
+          return block;
+        }
+        const outcome = applyFilter(state, block.text);
+        if (!outcome) return block;
+        contentChanged = true;
+        return { ...block, text: outcome.filtered };
+      });
+      if (contentChanged) {
+        nextContent = mapped;
+        changed = true;
+      }
+    }
 
-export default { id, server }
+    // Replace via spreading the original; structured output is preserved.
+    if (changed) {
+      event.result = { ...result, output: nextOutput, content: nextContent };
+    }
+  });
+
+  // Former experimental.text.complete. An event is observer-only: it is the
+  // plugin's consumed representation, not the persisted assistant message.
+  // Filter/count/log a copy and never claim to edit stored text.
+  void observeTextEnded(ctx, signal, state);
+}
+
+async function observeTextEnded(
+  ctx: SafetyContext,
+  signal: AbortSignal,
+  state: PluginState,
+): Promise<void> {
+  try {
+    for await (const event of ctx.event.subscribe({
+      types: [SESSION_TEXT_ENDED] as const,
+      signal,
+    })) {
+      if (event.type !== SESSION_TEXT_ENDED) continue;
+      if (state.whitelist.length === 0) continue;
+      const text = event.data.text;
+      if (!v.is(v.string(), text)) continue;
+      // Observer-only: discard the filtered copy; do not mutate the event.
+      applyFilter(state, text);
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      log.warn(`session.text.ended subscription ended: ${String(error)}`);
+    }
+  }
+}

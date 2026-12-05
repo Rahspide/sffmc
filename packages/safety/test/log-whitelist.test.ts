@@ -1,5 +1,9 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, spyOn } from "bun:test";
 import * as v from "valibot";
+import type { ToolAfterEvent, ToolResultLike } from "./_fake-v2-ctx.ts";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { suppressLine, filterLines } from "../src/log-whitelist/filter.ts";
 
 describe("shouldKeep (via filterLines, single-line input)", () => {
@@ -181,16 +185,9 @@ describe("filterLines with suppressPatterns", () => {
     expect(result.dropped).toBe(1);
   });
 
-  it("suppression in filterLines via tool.execute.after hook", async () => {
-    // Mock loadConfig returns a whitelist that catches errors, plus suppress patterns
-    await import("../src/log-whitelist/index");
-
-    // We need to inject config with suppress_patterns. The server reads from
-    // ~/.config/SFFMC/log-whitelist.yaml, which doesn't exist on this machine.
-    // So the hook will use the defaultConfig (empty whitelist → no-op).
-    //
-    // Instead, test the filterLines function directly with the same pipeline
-    // the hook uses, verifying the end-to-end data flow.
+  it("suppression in filterLines as used by the execute.after content filter", () => {
+    // Native tool.execute.after filtering reads ~/.config/SFFMC/log-whitelist.yaml.
+    // Keep this as a direct pipeline check of the same filterLines call.
     const lines = [
       "slim preset opencode-go not found in presets",
       "ERROR: disk full",
@@ -207,8 +204,8 @@ describe("filterLines with suppressPatterns", () => {
     expect(result.dropped).toBe(2);
   });
 
-  it("suppression in filterLines via experimental.text.complete hook", async () => {
-    // Same pattern — verify suppress + whitelist pipeline for text completion
+  it("suppression in filterLines as used by the session.text.ended observer", () => {
+    // Same pattern — verify the suppress + whitelist pipeline used for text events
     const lines = [
       "db-optimizer: table name mismatch in schema",
       "WARN: low disk space",
@@ -227,69 +224,115 @@ describe("filterLines with suppressPatterns", () => {
   });
 });
 
-describe("Plugin entry", () => {
-  it("exports default object with id and server function", async () => {
-    const mod = await import("../src/log-whitelist/index");
-    expect(mod.default).toBeDefined();
-    expect(mod.default.id).toBe("@sffmc/safety");
-    expect(v.is(v.function_(), mod.default.server)).toBe(true);
+// ---------------------------------------------------------------------------
+// Native V2 registration + filtering behaviour
+// ---------------------------------------------------------------------------
+
+const configDir = resolve(homedir(), ".config/SFFMC");
+const configPath = resolve(configDir, "log-whitelist.yaml");
+
+function removeConfig(): void {
+  if (existsSync(configPath)) unlinkSync(configPath);
+}
+
+function writeWhitelistConfig(): void {
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(configPath, 'whitelist:\n  - "ALLOW"\nlog_filtered_count: true\n');
+}
+
+async function boot() {
+  const { registerLogWhitelist } = await import("../src/log-whitelist/index.ts");
+  const { createFakeV2Context } = await import("./_fake-v2-ctx.ts");
+  const fake = createFakeV2Context();
+  await registerLogWhitelist(fake.ctx, fake.signal);
+  return fake;
+}
+
+function completedResult(result: ToolResultLike): ToolAfterEvent {
+  return {
+    tool: "bash",
+    sessionID: "s1",
+    agent: "build",
+    messageID: "m1",
+    id: "c1",
+    codemode: false,
+    input: { command: "run" },
+    status: "completed",
+    result,
+  };
+}
+
+describe("Native log-whitelist registration", () => {
+  beforeAll(removeConfig);
+  afterAll(removeConfig);
+
+  it("registers execute.after and subscribes to session.text.ended", async () => {
+    const fake = await boot();
+    expect(fake.registeredNames().tool).toContain("execute.after");
+    expect(fake.subscribeRecords.some((r) => r.types?.includes("session.text.ended"))).toBe(true);
+    fake.abort();
   });
 
-  it("server returns expected hooks", async () => {
-    const mod = await import("../src/log-whitelist/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
-    expect(v.is(v.function_(), hooks["tool.execute.after"])).toBe(true)
-    expect(v.is(v.function_(), hooks["experimental.text.complete"])).toBe(true)
+  it("leaves content untouched when the whitelist is empty", async () => {
+    const fake = await boot();
+    const event = completedResult({ content: "ERROR: something\ninfo: nothing", metadata: { keep: true } });
+    await fake.runToolAfter(event);
+    expect(event.result).toEqual({ content: "ERROR: something\ninfo: nothing", metadata: { keep: true } });
+    fake.abort();
   });
 
-  it("tool.execute.after is a no-op when whitelist is empty", async () => {
-    // Default config has empty whitelist — so nothing should be filtered
-    const mod = await import("../src/log-whitelist/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  describe("with a whitelist configured", () => {
+    beforeAll(writeWhitelistConfig);
+    afterAll(removeConfig);
+
+    it("filters string content and keeps metadata/structured output", async () => {
+      const fake = await boot();
+      const event = completedResult({
+        content: "ALLOW keep\nBLOCK drop",
+        metadata: { keep: true },
+        output: { structured: true },
+      });
+      await fake.runToolAfter(event);
+      expect(event.result.content).toBe("ALLOW keep");
+      expect(event.result.metadata).toEqual({ keep: true });
+      expect(event.result.output).toEqual({ structured: true });
+      fake.abort();
     });
 
-    const result = { output: "ERROR: something\ninfo: nothing" };
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s1", callID: "c1" },
-      result,
-    );
-    // Output unchanged since whitelist is empty
-    expect(result.output).toBe("ERROR: something\ninfo: nothing");
-  });
-
-  it("tool.execute.after skips non-string output", async () => {
-    const mod = await import("../src/log-whitelist/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+    it("filters text parts and preserves file attachments", async () => {
+      const fake = await boot();
+      const file = { type: "file", uri: "file:///tmp/image.png", mime: "image/png", name: "image.png" };
+      const event = completedResult({
+        content: [{ type: "text", text: "ALLOW keep\nBLOCK drop" }, file],
+      });
+      await fake.runToolAfter(event);
+      expect(event.result.content).toEqual([{ type: "text", text: "ALLOW keep" }, file]);
+      fake.abort();
     });
 
-    const result = { output: { structured: true } };
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s1", callID: "c1" },
-      result,
-    );
-    // Structured output passed through
-    expect(result.output).toEqual({ structured: true });
-  });
-
-  it("text.complete is a no-op when whitelist is empty", async () => {
-    const mod = await import("../src/log-whitelist/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+    it("session.text.ended observer cannot mutate durable event text but logs its filtered view", async () => {
+      const fake = await boot();
+      const original = "ALLOW keep\nBLOCK drop";
+      const event = {
+        id: "e1",
+        created: 1,
+        type: "session.text.ended",
+        durable: { aggregateID: "s1", seq: 1, version: 1 },
+        data: { sessionID: "s1", assistantMessageID: "m1", ordinal: 0, text: original },
+      };
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await fake.emit(event);
+        expect(event.data.text).toBe(original);
+        const logged = warn.mock.calls
+          .flat()
+          .filter((value) => v.is(v.string(), value))
+          .join(" ");
+        expect(logged).toContain("filtered");
+      } finally {
+        warn.mockRestore();
+        fake.abort();
+      }
     });
-
-    const data = { text: "ERROR: something\ninfo: nothing" };
-    await hooks["experimental.text.complete"]!(
-      { sessionID: "s1", messageID: "m1", partID: "p1" },
-      data,
-    );
-    expect(data.text).toBe("ERROR: something\ninfo: nothing");
   });
 });

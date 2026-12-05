@@ -82,12 +82,17 @@ export interface CompiledRule {
     /** Matching phase — mirrored from `RuleMatch.phase` (default normalized). */
     phase?: "raw" | "normalized";
   };
+  /** Set when a restrictive rule could not be compiled safely. The gate
+   *  denies it instead of silently dropping it (fail closed). */
+  invalid?: string;
 }
 
 /**
  * Pre-compile all rules. Patterns flagged as ReDoS-unsafe by `safe-regex`
  * (which also rejects patterns that fail to compile — its analyzer runs
- * `new RegExp` internally) are dropped with a warning. Returns the safe
+ * `new RegExp` internally) are reported. Restrictive rules (deny/ask) are
+ * kept with `invalid` set so the gate can fail closed; dropping them would
+ * silently allow the call they were meant to block. Returns the compiled
  * subset plus the list of skipped entries so callers can surface them in
  * logs / health checks.
  */
@@ -104,17 +109,37 @@ export function compileRules(rawRules: Rules) {
       const msg = `unsafe command_match (ReDoS) — rule skipped: /${patternSource}/`;
       log.warn(msg);
       errors.push(msg);
+      if (rule.action !== "allow") {
+        rules.push({
+          match: rule.match,
+          action: rule.action,
+          invalid: "unsafe command_match",
+        });
+      }
       continue;
     }
-    rules.push({
-      match: rule.match,
-      action: rule.action,
-      commandMatch: {
-        source: patternSource,
-        regex: new RegExp(patternSource),
-        phase: rule.match.phase === "raw" ? "raw" : "normalized",
-      },
-    });
+    try {
+      rules.push({
+        match: rule.match,
+        action: rule.action,
+        commandMatch: {
+          source: patternSource,
+          regex: new RegExp(patternSource),
+          phase: rule.match.phase === "raw" ? "raw" : "normalized",
+        },
+      });
+    } catch (e) {
+      const msg = `invalid command_match — rule skipped: /${patternSource}/ (${String(e)})`;
+      log.warn(msg);
+      errors.push(msg);
+      if (rule.action !== "allow") {
+        rules.push({
+          match: rule.match,
+          action: rule.action,
+          invalid: "invalid command_match",
+        });
+      }
+    }
   }
   return { rules, errors };
 }
@@ -142,7 +167,9 @@ export function loadRules(path: string): Rules {
   } catch (e) {
     log.warn({ err: e, path }, "rules: loadRules failed — entering panic mode")
     panicMode = true;
-    return { version: 1, rules: [] };
+    // Rethrow so the watcher can keep the last good rules instead of
+    // replacing them with an empty list.
+    throw e;
   }
 }
 
@@ -153,19 +180,21 @@ export function watchRules(
   let lastMtime = existsSync(path) ? statSync(path).mtimeMs : 0;
 
   const interval = setInterval(() => {
-    if (!existsSync(path)) return;
-    const mtime = statSync(path).mtimeMs;
-    if (mtime > lastMtime) {
+    // Full stat/read/recompile transaction in one catch: a file replacement
+    // between existsSync and statSync can throw, and a failed recompile must
+    // retain the last good rules with panic set.
+    try {
+      if (!existsSync(path)) return;
+      const mtime = statSync(path).mtimeMs;
+      if (mtime <= lastMtime) return;
       lastMtime = mtime;
-      try {
-        const rules = loadRules(path);
-        panicMode = false;
-        onChange(rules);
-      } catch (e) {
-        log.warn({ err: e, path }, "rules: watchRules reload failed — entering panic mode")
-        panicMode = true;
-        onChange({ version: 1, rules: [] });
-      }
+      const rules = loadRules(path);
+      // Successful parse clears panic inside parseRules() and replaces
+      // the active rule set.
+      onChange(rules);
+    } catch (e) {
+      panicMode = true;
+      log.warn({ err: e, path }, "rules: watchRules reload failed — retaining last good rules")
     }
   }, 1000);
 

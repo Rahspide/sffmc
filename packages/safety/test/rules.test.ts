@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach } from "bun:test";
-import * as v from "valibot";
-import { parseRules, loadRules, isPanicMode } from "../src/rules/rules.ts";
+import { parseRules, loadRules, isPanicMode, resetPanicMode } from "../src/rules/rules.ts";
 import { evaluate } from "../src/rules/gate.ts";
 import { writeFileSync, unlinkSync } from "fs";
 
@@ -223,6 +222,13 @@ describe("loadRules", () => {
     expect(rules.rules.length).toBe(0);
   });
 
+  it("throws and sets panic mode on an invalid file (missing stays default)", () => {
+    writeFileSync(TEST_RULES_PATH, "invalid: [");
+    expect(() => loadRules(TEST_RULES_PATH)).toThrow();
+    expect(isPanicMode()).toBe(true);
+    resetPanicMode();
+  });
+
   it("loads from file", () => {
     writeFileSync(TEST_RULES_PATH, `version: 1
 rules:
@@ -234,21 +240,17 @@ rules:
   });
 });
 
-describe("Plugin entry", () => {
-  it("exports default object with id and server function", async () => {
-    const mod = await import("../src/rules/index");
-    expect(mod.default).toBeDefined();
-    expect(mod.default.id).toBe("@sffmc/safety");
-    expect(v.is(v.function_(), mod.default.server)).toBe(true);
-  });
+describe("Native rules registration", () => {
+  it("registerRules installs execute.before + permission.evaluate and returns a cleanup", async () => {
+    const { registerRules } = await import("../src/rules/index.ts");
+    const { createFakeV2Context } = await import("./_fake-v2-ctx.ts");
+    const fake = createFakeV2Context();
 
-  it("server returns hooks with tool.execute.before and permission.ask", async () => {
-    const mod = await import("../src/rules/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
-    expect(v.is(v.function_(), hooks["tool.execute.before"])).toBe(true)
-    expect(v.is(v.function_(), hooks["permission.ask"])).toBe(true)
+    const cleanup = await registerRules(fake.ctx);
+
+    expect(fake.registeredNames().tool).toContain("execute.before");
+    expect(fake.registeredNames().permission).toContain("evaluate");
+    expect(cleanup).toBeTypeOf("function");
+    await cleanup();
   });
 });

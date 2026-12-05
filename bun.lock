@@ -54,7 +54,9 @@
       "name": "@sffmc/safety",
       "version": "0.16.5",
       "dependencies": {
+        "@opencode/plugin": "2.4.5",
         "@sffmc/utilities": "workspace:*",
+        "safe-regex": "^2.1.1",
         "valibot": "^1.4.2",
         "yaml": "^2.5.0",
       },

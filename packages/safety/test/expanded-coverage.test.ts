@@ -299,7 +299,7 @@ describe("compileRules — ReDoS filter", () => {
     expect(result.rules[0].commandMatch?.phase).toBe("raw");
   });
 
-  test("ReDoS-unsafe pattern dropped, error reported", () => {
+  test("ReDoS-unsafe pattern retained as invalid, error reported", () => {
     // Catastrophic backtracking pattern: nested quantifier.
     // safe-regex (limit=25) flags (a+)+ and similar.
     const rules: Rules = {
@@ -316,8 +316,12 @@ describe("compileRules — ReDoS filter", () => {
     const result = compileRules(rules);
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatch(/ReDoS|unsafe/);
-    expect(result.rules).toHaveLength(1);
-    expect(result.rules[0].commandMatch?.source).toBe("rm -rf /");
+    // A restrictive rule must stay in the compiled set as an invalid marker:
+    // dropping it outright would let the unsafe tool call through.
+    expect(result.rules).toHaveLength(2);
+    expect(result.rules[0].invalid).toBeDefined();
+    expect(result.rules[0].commandMatch).toBeUndefined();
+    expect(result.rules[1].commandMatch?.source).toBe("rm -rf /");
   });
 
   test("rule without command_match compiles without regex", () => {
@@ -472,26 +476,28 @@ describe("evaluate() — fail-closed", () => {
     expect(result.action).toBe("allow");
   });
 
-  test("command field present but not a string → skip normalization", () => {
-    // If args.command is a number, the gate does NOT normalize. The
-    // command_match rule is skipped (not a string). Result: no match
-    // → allow. This is the safest behavior; failing closed on
-    // unexpected types would be a regression for callers passing
-    // shape-only args.
+  test("a non-string command under a restrictive rule → deny (cannot inspect)", () => {
+    // A number command cannot be matched against command_match. For a
+    // restrictive rule that is insufficient context, so the gate fails closed.
     const rules: Rules = {
       version: 1,
       rules: [
         { match: { tool: "bash", command_match: "rm -rf /" }, action: "deny" },
       ],
     };
-    // SAFETY: test fixture intentionally passes a non-string `command` to exercise the unexpected-type branch; `as string` is the documented escape hatch for the test invariant
+    // SAFETY: test fixture intentionally passes a non-string `command` to exercise the malformed-input branch; `as string` is the documented escape hatch for the test invariant
     const result = evaluate(
       rules,
       "bash",
       { command: 42 as string },
       PROJECT_ROOT,
     );
-    expect(result.action).toBe("allow");
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/cannot inspect command|failing closed/);
+    // The same malformed shape is not globally rejected for an unrelated tool.
+    expect(evaluate(rules, "read", { command: 42 as string }, PROJECT_ROOT).action).toBe(
+      "allow",
+    );
   });
 });
 
@@ -619,29 +625,33 @@ describe("evaluate() — path_outside edge cases", () => {
     ).toBe("allow");
   });
 
-  test("non-string path entry in array — ignored, not crash", () => {
-    // SAFETY: test fixture intentionally passes a non-string path entry to exercise the unexpected-type branch; `as string` is the documented escape hatch for the test invariant
+  test("non-string path entry in array under restrictive rule → deny (malformed)", () => {
+    // SAFETY: test fixture intentionally passes a non-string path entry to exercise the malformed-input branch; `as string` is the documented escape hatch for the test invariant
+    const result = evaluate(
+      rules,
+      "write",
+      { paths: [42 as string, "/project/a.ts"] },
+      "/project",
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/malformed path|failing closed/);
+    // Unrestricted tools accept the same malformed shape.
     expect(
-      evaluate(
-        rules,
-        "write",
-        { paths: [42 as string, "/project/a.ts"] },
-        "/project",
-      ).action,
+      evaluate(rules, "custom_tool", { paths: [42 as string] }, "/project").action,
     ).toBe("allow");
   });
 
-  test("path key not in path_keys list — ignored", () => {
-    // `randomKey` is not extracted, so no path is checked; the rule
-    // does not fire → allow.
-    expect(
-      evaluate(
-        rules,
-        "write",
-        { randomKey: "/etc/passwd" },
-        "/project",
-      ).action,
-    ).toBe("allow");
+  test("unknown-only path keys under a restrictive path rule → deny (cannot inspect)", () => {
+    // `randomKey` is never extracted, so a required-path rule has no path
+    // to inspect and fails closed.
+    const result = evaluate(
+      rules,
+      "write",
+      { randomKey: "/etc/passwd" },
+      "/project",
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/cannot inspect path|failing closed/);
   });
 
   test("path_outside rule with `from` and `to` keys — both must be inside", () => {
@@ -757,10 +767,9 @@ rules:
     expect(loaded.rules[0].match.tool).toBe("read");
   });
 
-  test("loadRules sets panic mode and returns empty on bad file", () => {
+  test("loadRules throws and sets panic mode on bad file", () => {
     writeFileSync(TEST_PATH, "invalid: [");
-    const loaded = loadRules(TEST_PATH);
-    expect(loaded.rules).toEqual([]);
+    expect(() => loadRules(TEST_PATH)).toThrow();
     expect(isPanicMode()).toBe(true);
     resetPanicMode();
   });
