@@ -150,8 +150,8 @@ describe("v2 plugin entry", () => {
   })
 })
 
-describe("MCP dispatch without a host surface", () => {
-  test("fails closed with a typed error and records the attempt", async () => {
+describe("MCP dispatch with no configured server", () => {
+  test("fails with a typed not-found error and records the attempt", async () => {
     const recorded: string[] = []
     const bridge = {
       checkBudget: (): string | null => null,
@@ -163,12 +163,16 @@ describe("MCP dispatch without a host surface", () => {
       },
       recordRejected: () => {},
     }
-    const dispatcher = new McpDispatcher({ getCtx: () => ({}) })
+    const dispatcher = new McpDispatcher({
+      getCtx: () => ({}),
+      getServers: () => [],
+    })
     const entry = { runID: "wf_entry", mcpBridge: bridge }
 
     await expect(dispatcher.call(entry as never, "some_tool", null)).rejects.toThrow(
-      /no MCP SDK surface/,
+      /not found/,
     )
-    expect(recorded).toEqual(["no MCP SDK surface available"])
+    expect(recorded).toHaveLength(1)
+    expect(recorded[0]).toContain("some_tool")
   })
 })

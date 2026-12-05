@@ -96,6 +96,7 @@ describe("WorkflowRuntime — DI (Dependency Inversion)", () => {
         calls.push({ method: "mcpDispatcher.call", args: [e, n, a] })
         return Promise.resolve({ ok: true })
       },
+      close: () => Promise.resolve(),
     }
     const runtime = new WorkflowRuntime(ctx, {
       services: { mcpDispatcher: mockMcpDispatcher },

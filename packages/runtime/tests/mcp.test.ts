@@ -10,15 +10,17 @@
 //      mcp.list() / mcp.call(name, args) and the values pass through the
 //      PRELUDE-injected host functions.
 //
-// wave 2c: discovery + dispatch read the engine's PluginContext port
-// (`toolList` / `toolCall`). The production v2 adapter supplies `toolList`
-// and leaves `toolCall` unset, so dispatch fails closed until wave 2e; the
-// dispatch tests below wire `toolCall` by hand to keep that path covered.
+// wave 2e: dispatch no longer goes through a host tool-call port. The runtime
+// owns an MCP client and connects to the servers listed in `workflow.yaml`
+// (`mcp:`), so the end-to-end tests below configure a REAL stdio server
+// (`_fixtures/mcp-stdio-server.ts`) and call it from a sandboxed script.
 
 import { describe, test, expect, afterAll } from "bun:test"
 import { tmpdir } from "node:os"
 import { mkdtempSync, rmSync } from "node:fs"
 import path from "node:path"
+
+const MCP_FIXTURE = path.join(import.meta.dir, "_fixtures", "mcp-stdio-server.ts")
 
 // Isolate persistence to a temp dir so we don't touch the real ~/.local/share.
 const tmpDir = mkdtempSync(path.join(tmpdir(), "sffmc-workflow-mcp-"))
@@ -370,11 +372,10 @@ describe("callLLM through the workflow runtime", () => {
 // ===========================================================================
 
 describe("sandbox guest can call mcp.list() and mcp.call()", () => {
-  test("guest script calls mcp.list() → returns parent tool list", async () => {
+  test("guest mcp.list() is empty when no server is configured", async () => {
     // SAFETY: test fixture; partial ctx for the guest mcp.list() sandbox test; cast is needed because PluginContext has many optional fields (only the supplied subset is exercised)
     const ctx = {
       config: {},
-      toolList: async () => ["mcp__a", "mcp__b", "mcp__c"],
       generate: async () => ({ text: "ok" }),
     } as PluginContext
 
@@ -392,55 +393,58 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     })
     const outcome = await runtime.wait({ runID, timeoutMs: 5000 })
     expect(outcome.status).toBe("completed")
-    expect(outcome.result).toEqual(["mcp__a", "mcp__b", "mcp__c"])
+    // `mcp.list()` reports what `mcp.call()` can actually dispatch: the
+    // runtime's own server tools. No `mcp:` config → nothing.
+    expect(outcome.result).toEqual([])
   })
 
-  test("guest script calls mcp.call(name, args) → reaches the host port", async () => {
-    // Wire ctx.toolCall — the runtime's dispatchMcpCall should hit it and
-    // return the result through the guest.
-    let toolCalls: Array<{ name: string; args: unknown }> = []
-    // SAFETY: test fixture; the `toolCall` port stands in for the wave 2e host
-    // bridge, so the dispatch path stays covered end-to-end.
-    const ctx: PluginContext = {
-      config: {},
-      toolList: async () => ["mcp__echo"],
-      toolCall: async (name, args) => {
-        toolCalls.push({ name, args })
-        return { echoed: args, viaSDK: true }
-      },
-    }
+  test("guest mcp.call() reaches a real MCP server through the runtime client", async () => {
+    // The whole path for real: sandbox guest → host primitive → dispatcher
+    // guards → MCP client → child process → JSON-RPC → back.
+    const ctx: PluginContext = { config: {} }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),
     })
+    runtime.setConfig({
+      mcp: [
+        {
+          name: "alpha",
+          transport: {
+            type: "stdio",
+            command: [process.execPath, MCP_FIXTURE],
+            environment: { MCP_FAKE_NAME: "alpha" },
+          },
+          timeoutMs: 5000,
+        },
+      ],
+    })
+
     const { runID } = await runtime.start({
       script: `export const meta = { name: "mcp-call", description: "test", phases: [] }
         async function main() {
-          const result = await mcp.call("mcp__echo", { msg: "hi" });
-          log("result=" + JSON.stringify(result));
-          return result;
+          const names = await mcp.list();
+          const result = await mcp.call("alpha__echo", { msg: "hi" });
+          return { names, result };
         }`,
       workspace: tmpDir,
     })
-    const outcome = await runtime.wait({ runID, timeoutMs: 5000 })
+    const outcome = await runtime.wait({ runID, timeoutMs: 15000 })
     expect(outcome.status).toBe("completed")
-    expect(toolCalls.length).toBe(1)
-    expect(toolCalls[0].name).toBe("mcp__echo")
-    expect(toolCalls[0].args).toEqual({ msg: "hi" })
-    expect(outcome.result).toEqual({ echoed: { msg: "hi" }, viaSDK: true })
+    // SAFETY: the run completed and the script returned this object shape by construction
+    const result = outcome.result as { names: string[]; result: { msg: string } }
+    expect(result.names).toContain("alpha__echo")
+    expect(result.result).toEqual({ msg: "hi" })
+
+    await runtime.closeMcp()
+    runtime.close()
   })
 
-  test("guest MCP call with no host surface → fail closed (script catches)", async () => {
-    // With no `toolCall` port the dispatch throws the typed error. The
-    // never-throw contract on agent() doesn't apply to primitives — mcp.call
-    // throws synchronously, so the script must try/catch it.
-    // SAFETY: test fixture; the v2 port has no `toolCall` — exactly what the
-    // production adapter produces — so this is the fail-closed path.
-    const ctx: PluginContext = {
-      config: {},
-      toolList: async () => ["mcp__nope"],
-      // NO toolCall: the v2 plugin context exposes no host tool-call surface.
-    }
+  test("guest MCP call with no server configured → typed not-found (script catches)", async () => {
+    // No `mcp:` config means no router tools. The never-throw contract on
+    // agent() does not apply to primitives — `mcp.call` throws, so the script
+    // must try/catch it.
+    const ctx: PluginContext = { config: {} }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),
@@ -462,7 +466,7 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     // SAFETY: outcome.status === "completed" narrowed by the line above; result is the documented guest-script return payload shape
     const result = outcome.result as { caught: boolean; msg?: string }
     expect(result.caught).toBe(true)
-    expect(result.msg).toContain("no MCP SDK surface")
+    expect(result.msg).toContain("not found")
   })
 
   test("guest mcp.call budget exhaustion → runtime returns error result", async () => {
@@ -471,14 +475,23 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
     // without exposing config. For this test we use the runtime's bridge
     // directly: spawn a workflow that calls mcp.call 3 times, then pre-fill
     // the bridge budget to its limit via reflection.
-    const ctx: PluginContext = {
-      config: {},
-      toolList: async () => ["mcp__echo"],
-      toolCall: async (_name, args) => ({ ok: args }),
-    }
+    const ctx: PluginContext = { config: {} }
 
     const runtime = new WorkflowRuntime(ctx, {
       persistence: new WorkflowPersistence({ dataDir: tmpDir }),
+    })
+    runtime.setConfig({
+      mcp: [
+        {
+          name: "alpha",
+          transport: {
+            type: "stdio",
+            command: [process.execPath, MCP_FIXTURE],
+            environment: { MCP_FAKE_NAME: "alpha" },
+          },
+          timeoutMs: 5000,
+        },
+      ],
     })
     const { runID } = await runtime.start({
       script: `export const meta = { name: "mcp-budget", description: "test", phases: [] }
@@ -489,15 +502,17 @@ describe("sandbox guest can call mcp.list() and mcp.call()", () => {
           // happy-path counter behavior (not the rejection path, which is
           // covered above).
           for (let i = 0; i < 3; i++) {
-            const r = await mcp.call("mcp__echo", { i });
+            const r = await mcp.call("alpha__echo", { i });
             out.push(r);
           }
           return out;
         }`,
       workspace: tmpDir,
     })
-    const outcome = await runtime.wait({ runID, timeoutMs: 5000 })
+    const outcome = await runtime.wait({ runID, timeoutMs: 15000 })
     expect(outcome.status).toBe("completed")
-    expect(outcome.result).toEqual([{ ok: { i: 0 } }, { ok: { i: 1 } }, { ok: { i: 2 } }])
+    expect(outcome.result).toEqual([{ i: 0 }, { i: 1 }, { i: 2 }])
+    await runtime.closeMcp()
+    runtime.close()
   })
 })
