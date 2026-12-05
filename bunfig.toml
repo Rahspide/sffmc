@@ -14,4 +14,7 @@ pathIgnorePatterns = [
   "dependencies/**",
   "node_modules/**",
   ".sffmc/**",
+  # Node-only RuleTester suites require native Node 22.18+ (RuleTester rejects Bun).
+  # Run them with `bun run test:lint`; keep them out of Bun test discovery.
+  "tools/oxlint/**",
 ]
