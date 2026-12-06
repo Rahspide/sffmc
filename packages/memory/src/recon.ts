@@ -43,10 +43,10 @@ export function buildRecon(
   const sections: string[] = [];
 
   const memoryText = memory
-    .filter(e => !isSensitiveSourcePath(e.source_path))
-    .map(
-      (e) =>
-        `[${e.source_path}${e.section ? ` > ${e.section}` : ""}]\n${e.content}`,
+    .flatMap((e) =>
+      isSensitiveSourcePath(e.source_path)
+        ? []
+        : [`[${e.source_path}${e.section ? ` > ${e.section}` : ""}]\n${e.content}`],
     )
     .join("\n\n");
   sections.push(

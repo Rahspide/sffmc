@@ -45,7 +45,7 @@ revision are not established; no external repository or commit is claimed.
   - `rules/no-array-filter-map.ts` and `rules/no-reduce-accumulator-copy.ts` (verbatim), registered in `index.ts` in alphabetical order.
   - `rules/no-runtime-typeof.ts` — `isExistenceProbe(node)` plus its guard, so `typeof x === "undefined"` existence probes are allowed.
   - `rules/no-shape-in-symbol-names.ts` — `isBorrowedMemberName(node)` plus its guard, so non-computed member/namespace access (`obj.shape`) is allowed.
-- Retained local: existing rule implementations and local tests; Effect plugin not registered; no configuration changes — the new rules are **not** enabled in `oxlint.config.ts`.
+- Retained local: existing rule implementations and local tests; Effect plugin not registered. The two adopted rules are enabled in `oxlint.config.ts` (`no-reduce-accumulator-copy`: `error`, `no-array-filter-map`: `warn`), as the owner decided on 2026-12-06; enabling them required one behaviour-preserving rewrite in `packages/memory/src/recon.ts` (filter+map to a single `flatMap`).
 - Deferred:
   - `rules/require-readable-spacing.ts` and `vendor/eslint-stylistic/**` — style policy, not enabled.
   - Structural rewrites of `shared/dictionary-types.ts`, `no-known-value-widening`, `no-object-parameters`, `no-unknown-returns`, `no-unknown-type-aliases`, `no-unknown-parameters`, `no-unsafe-dictionary-type`, `require-safety-comment-for-type-assertion` — no base to separate upstream fixes from local deviations.
@@ -53,5 +53,5 @@ revision are not established; no external repository or commit is claimed.
   - Also not adopted: `shared/scope.ts`, `shared/function-parameters.ts`, `shared/type-alias-resolution.ts`.
 - Verification:
   - `docker run --rm --memory=2g -v "$PWD":/work -w /work node:22 sh -c 'node --version && node --test tools/oxlint/anti-slop/rules/*.test.ts'` — Node v22.23.5, 15/15 files pass, exit 0.
-  - `docker run --rm --memory=2g -v "$PWD":/work -w /work oven/bun:1.4.0 bun run lint` — `Found 0 warnings and 0 errors.`, exit 0.
+  - `docker run --rm --memory=2g -v "$PWD":/work -w /work oven/bun:1.4.0 bun run lint` — `Found 0 warnings and 0 errors.`, exit 0, with both adopted rules enabled.
   - `docker run --rm --memory=2g -v "$PWD":/work -w /work oven/bun:1.4.0 bun run typecheck` — exit 0.
