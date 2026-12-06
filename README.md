@@ -9,10 +9,11 @@
 
 ### OpenCode plugins ported from Xiaomi MiMo-Code — drop in, no fork required
 
-[**🚀 Quick start**](#-quick-start) · [**📖 Docs**](./docs/getting-started.md) · [**💬 Changelog**](./CHANGELOG.md) · [**🤝 Contributing**](./CONTRIBUTING.md)
+[**🚀 Quick start**](#-quick-start) · [**📥 Install**](./docs/install.md) · [**📦 Packages**](#-the-5-packages) · [**📖 Docs**](./docs/getting-started.md) · [**💬 Changelog**](./CHANGELOG.md) · [**🤝 Contributing**](./CONTRIBUTING.md)
 
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
+[![OpenCode](https://img.shields.io/badge/OpenCode-2.4.x-58a6ff)](https://opencode.ai)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
@@ -22,6 +23,22 @@
 </div>
 
 ---
+
+<details>
+<summary>Contents</summary>
+
+- [TL;DR](#-tldr)
+- [Why SFFMC?](#-why-sffmc)
+- [What's in the box?](#-whats-in-the-box)
+- [The 5 packages](#-the-5-packages)
+- [Quick start](#-quick-start)
+- [CLI reference](#-cli-reference)
+- [Architecture](#-architecture)
+- [Quality gates](#-quality-gates)
+- [Documentation](#-documentation)
+- [Contributing](#-contributing)
+
+</details>
 
 ## ⚡ TL;DR
 
@@ -179,13 +196,13 @@ In a session, the `sffmc_health` tool runs 13 diagnostics. ✅
 
 ```bash
 # macOS / Linux (requires SSH key on GitHub)
-curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | bash
 
 # Windows PowerShell
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch or tag with `SFFMC_VERSION` (tags up to `v0.16.5` are the v1-compatible line).
+The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch or tag with `SFFMC_VERSION` (tags up to `v0.16.5` are the v1-compatible line; `v0.17.0` is the first v2 release).
 
 ### Option C — from source
 

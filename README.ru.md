@@ -9,10 +9,11 @@
 
 ### Плагины OpenCode, портированные из Xiaomi MiMo-Code — drop in, без форка
 
-[**🚀 Быстрый старт**](#-быстрый-старт) · [**📖 Документация**](./docs/getting-started.md) · [**💬 Changelog**](./CHANGELOG.md) · [**🤝 Contributing**](./CONTRIBUTING.md)
+[**🚀 Быстрый старт**](#-быстрый-старт) · [**📥 Установка**](./docs/install.md) · [**📦 Пакеты**](#-пять-пакетов) · [**📖 Документация**](./docs/getting-started.md) · [**💬 История изменений**](./CHANGELOG.ru.md) · [**🤝 Участие**](./CONTRIBUTING.md)
 
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
+[![OpenCode](https://img.shields.io/badge/OpenCode-2.4.x-58a6ff)](https://opencode.ai)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
@@ -22,6 +23,22 @@
 </div>
 
 ---
+
+<details>
+<summary>Содержание</summary>
+
+- [TL;DR](#-tldr)
+- [Зачем SFFMC?](#-зачем-sffmc)
+- [Что внутри?](#-что-внутри)
+- [Пять пакетов](#-пять-пакетов)
+- [Быстрый старт](#-быстрый-старт)
+- [CLI-справочник](#-cli-справочник)
+- [Архитектура](#-архитектура)
+- [Quality gates](#-quality-gates)
+- [Документация](#-документация)
+- [Contributing](#-contributing)
+
+</details>
 
 ## ⚡ TL;DR
 
@@ -179,13 +196,13 @@ safety, memory, runtime и cognition трижды, потому что у cognit
 
 ```bash
 # macOS / Linux (нужен SSH-ключ на GitHub)
-curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | bash
 
 # Windows PowerShell
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Ветку или тег можно переопределить через `SFFMC_VERSION` (теги до `v0.16.5` относятся к линии, совместимой с v1).
+Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Ветку или тег можно переопределить через `SFFMC_VERSION` (теги до `v0.16.5` относятся к линии, совместимой с v1; `v0.17.0`: первый релиз v2).
 
 ### Вариант C — из исходников
 
