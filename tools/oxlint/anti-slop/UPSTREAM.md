@@ -10,7 +10,7 @@ revision are not established; no external repository or commit is claimed.
 - Binary: `node_modules/.bin/oxlint`.
 - Config: root `oxlint.config.ts`, invoked as
   `oxlint --config oxlint.config.ts` by the root `lint` script.
-- Generic plugin: `./tools/oxlint/anti-slop/index.ts` (15 rules).
+- Generic plugin: `./tools/oxlint/anti-slop/index.ts` (17 rules).
 - Optional Effect plugin: `./tools/oxlint/anti-slop/effect/index.ts`
   (preserved; not registered in `jsPlugins` because no package manifest
   directly depends on `effect`).
@@ -36,3 +36,22 @@ revision are not established; no external repository or commit is claimed.
   non-const `as` assertions in package source. Fixing them requires package
   source edits.
 - Effect plugin — no direct `effect` dependency in any package manifest.
+
+## Update pass (2026-12-06)
+
+- Incoming identity: bundled `install-anti-slop` skill snapshot (`assets/anti-slop`), staged via `scripts/install.mjs` at `/tmp/opencode/anti-slop-stage/incoming/`. Base unknown: no recoverable upstream revision, no commit claimed.
+- Adopted (conservative port, understood hunks only):
+  - `shared/array-method.ts` (verbatim) — array evidence, scope-resolved bindings, static method names.
+  - `rules/no-array-filter-map.ts` and `rules/no-reduce-accumulator-copy.ts` (verbatim), registered in `index.ts` in alphabetical order.
+  - `rules/no-runtime-typeof.ts` — `isExistenceProbe(node)` plus its guard, so `typeof x === "undefined"` existence probes are allowed.
+  - `rules/no-shape-in-symbol-names.ts` — `isBorrowedMemberName(node)` plus its guard, so non-computed member/namespace access (`obj.shape`) is allowed.
+- Retained local: existing rule implementations and local tests; Effect plugin not registered; no configuration changes — the new rules are **not** enabled in `oxlint.config.ts`.
+- Deferred:
+  - `rules/require-readable-spacing.ts` and `vendor/eslint-stylistic/**` — style policy, not enabled.
+  - Structural rewrites of `shared/dictionary-types.ts`, `no-known-value-widening`, `no-object-parameters`, `no-unknown-returns`, `no-unknown-type-aliases`, `no-unknown-parameters`, `no-unsafe-dictionary-type`, `require-safety-comment-for-type-assertion` — no base to separate upstream fixes from local deviations.
+  - Incoming `effect/**` rules — no Effect dependency in this plugin.
+  - Also not adopted: `shared/scope.ts`, `shared/function-parameters.ts`, `shared/type-alias-resolution.ts`.
+- Verification:
+  - `docker run --rm --memory=2g -v "$PWD":/work -w /work node:22 sh -c 'node --version && node --test tools/oxlint/anti-slop/rules/*.test.ts'` — Node v22.23.5, 15/15 files pass, exit 0.
+  - `docker run --rm --memory=2g -v "$PWD":/work -w /work oven/bun:1.4.0 bun run lint` — `Found 0 warnings and 0 errors.`, exit 0.
+  - `docker run --rm --memory=2g -v "$PWD":/work -w /work oven/bun:1.4.0 bun run typecheck` — exit 0.

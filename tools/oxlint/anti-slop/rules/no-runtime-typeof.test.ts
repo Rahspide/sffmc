@@ -9,6 +9,8 @@ const allowInTypeGuards = [{ allowInTypeGuards: true }];
 tester.run("anti-slop/no-runtime-typeof", noRuntimeTypeofRule, {
 	valid: [
 		"const value = input;",
+		'if (typeof maybeThing === "undefined") use(maybeThing);',
+		'if (typeof maybeThing !== "undefined") use(maybeThing);',
 		{
 			code: 'function isString(value: unknown): value is string { return typeof value === "string"; }',
 			options: allowInTypeGuards,
