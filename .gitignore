@@ -6,7 +6,6 @@ dist/
 coverage/
 .vscode/
 .opencode/
-.openchamber/
 .mimocode/
 .idea/
 .env
