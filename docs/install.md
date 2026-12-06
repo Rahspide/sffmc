@@ -29,7 +29,7 @@ so a clone without `node_modules` cannot load), and then runs `sffmc init`.
 ### macOS / Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | bash
 ```
 
 ### Windows (PowerShell)
@@ -158,18 +158,19 @@ confirmation prompt.
 
 ## Pinning a specific version
 
-By default the one-liner installs the `main` branch. Pin a version with the
-`SFFMC_VERSION` env var (tags up to `v0.16.5` are the v1-compatible line and do
-not load on OpenCode v2):
+By default the one-liner installs the `main` branch. Pin a version by setting
+`SFFMC_VERSION` on the `bash` side of the pipe. `v0.17.0` is the first v2
+release; tags up to `v0.16.5` are the v1-compatible line and do not load on
+OpenCode v2.
 
 ```bash
-SFFMC_VERSION=v0.16.5 curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | SFFMC_VERSION=v0.17.0 bash
 ```
 
 Or override the install directory:
 
 ```bash
-SFFMC_INSTALL_DIR=/opt/sffmc SFFMC_VERSION=v0.16.5 curl -fsSL ... | sh
+curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | SFFMC_INSTALL_DIR=/opt/sffmc SFFMC_VERSION=v0.17.0 bash
 ```
 
 ## Verify
