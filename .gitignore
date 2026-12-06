@@ -6,6 +6,17 @@ dist/
 coverage/
 .vscode/
 .opencode/
+.openchamber/
+.agent/
+.agents/
+.claude/
+.codex/
+.continue/
+.cursor/
+.gemini/
+.pi/
+.roo/
+.windsurf/
 .mimocode/
 .idea/
 .env
@@ -15,14 +26,8 @@ dependencies/
 # Ignore auto-generated codemap files (maintained by codemap tool)
 **/codemap.md
 .codegraph/
-# Ignore .slim/* runtime files
-.slim/*
-# BEGIN oh-my-opencode-slim clonedeps
-# (cloned source repos — gitignored)
-.slim/clonedeps/repos/
-# (the structured manifest is reviewable project metadata and IS tracked)
-!.slim/clonedeps.json
-# END oh-my-opencode-slim clonedeps
+# Internal harness: cloned dependency sources and manifests are local only.
+.slim/
 
 # Internal process artifacts (move to ~/.superpowers/sdd/<project>/)
 /docs/superpowers/
