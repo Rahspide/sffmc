@@ -14,7 +14,7 @@
     },
     "packages/cognition": {
       "name": "@sffmc/cognition",
-      "version": "0.16.5",
+      "version": "0.17.0",
       "dependencies": {
         "@opencode/plugin": "2.4.5",
         "@sffmc/utilities": "workspace:*",
@@ -28,7 +28,7 @@
     },
     "packages/memory": {
       "name": "@sffmc/memory",
-      "version": "0.16.5",
+      "version": "0.17.0",
       "dependencies": {
         "@opencode/plugin": "2.4.5",
         "@sffmc/utilities": "workspace:*",
@@ -39,7 +39,7 @@
     },
     "packages/runtime": {
       "name": "@sffmc/runtime",
-      "version": "0.16.5",
+      "version": "0.17.0",
       "dependencies": {
         "@opencode/plugin": "2.4.5",
         "@sffmc/utilities": "workspace:*",
@@ -55,7 +55,7 @@
     },
     "packages/safety": {
       "name": "@sffmc/safety",
-      "version": "0.16.5",
+      "version": "0.17.0",
       "dependencies": {
         "@opencode/plugin": "2.4.5",
         "@sffmc/utilities": "workspace:*",
@@ -66,7 +66,7 @@
     },
     "packages/utilities": {
       "name": "@sffmc/utilities",
-      "version": "0.16.5",
+      "version": "0.17.0",
       "dependencies": {
         "valibot": "^1.4.2",
         "yaml": "^2.0.0",

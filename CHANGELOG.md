@@ -2,7 +2,7 @@
 
 All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 
-## Unreleased
+## v0.17.0 - OpenCode v2 support (2026-12-06)
 
 ### Added
 

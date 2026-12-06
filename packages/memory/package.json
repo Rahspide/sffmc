@@ -1,6 +1,6 @@
 {
   "name": "@sffmc/memory",
-  "version": "0.16.5",
+  "version": "0.17.0",
   "category": "msp",
   "type": "module",
   "main": "src/index.ts",

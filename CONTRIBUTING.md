@@ -171,4 +171,4 @@ into. Restart OpenCode to load your TypeScript changes.
 
 ## Release process
 
-See [RELEASE.md](RELEASE.md). v0.16.5 is the current release; future tags may be published per-plugin.
+See [RELEASE.md](RELEASE.md). v0.17.0 is the current release; future tags may be published per-plugin.
