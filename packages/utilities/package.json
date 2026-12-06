@@ -15,6 +15,7 @@
     "typecheck": "bun build --target=bun --no-bundle src/index.ts"
   },
   "dependencies": {
+    "safe-regex": "^2.1.1",
     "valibot": "^1.4.2",
     "yaml": "^2.0.0"
   },
