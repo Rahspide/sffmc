@@ -102,28 +102,18 @@ describe("max-mode checkpoint integration — maxMode.maxCandidates", () => {
   it("(c) generateCandidates safety cap clamps n to maxCandidates when n > cap", async () => {
     // Build a 25-candidate request with maxCandidates=4. The safety cap
     // at `Math.min(config.n, config.maxCandidates ?? 10)` must clamp
-    // the number of parallel session.message() calls to 4.
-    const mockMessage = async () => ({
-      content: [{ type: "text" as const, text: "draft" }],
-      usage: { totalTokens: 1 },
-    });
-    void mockMessage;
-
+    // the number of parallel generate.text calls to 4.
     let calls = 0;
     // SAFETY: test mock — countingCtx shape narrowed via satisfies; no annotation, single inference
     const countingCtx = {
-      client: {
-        session: {
-          message: async () => {
+      experimental: {
+        generate: {
+          text: async () => {
             calls++;
-            return {
-              content: [{ type: "text" as const, text: "draft" }],
-              usage: { totalTokens: 1 },
-            };
+            return { text: "draft" };
           },
         },
       },
-      config: { model: "test-model" },
     } satisfies Parameters<typeof generateCandidates>[2];
 
     const result = await generateCandidates(
@@ -141,18 +131,14 @@ describe("max-mode checkpoint integration — maxMode.maxCandidates", () => {
     let calls = 0;
     // SAFETY: test mock — ctx shape narrowed via satisfies; no annotation, single inference
     const ctx = {
-      client: {
-        session: {
-          message: async () => {
+      experimental: {
+        generate: {
+          text: async () => {
             calls++;
-            return {
-              content: [{ type: "text" as const, text: "ok" }],
-              usage: { totalTokens: 1 },
-            };
+            return { text: "ok" };
           },
         },
       },
-      config: { model: "test-model" },
     } satisfies Parameters<typeof generateCandidates>[2];
 
     const result = await generateCandidates(
@@ -172,18 +158,14 @@ describe("max-mode checkpoint integration — maxMode.maxCandidates", () => {
     let calls = 0;
     // SAFETY: test mock — ctx shape narrowed via satisfies; no annotation, single inference
     const ctx = {
-      client: {
-        session: {
-          message: async () => {
+      experimental: {
+        generate: {
+          text: async () => {
             calls++;
-            return {
-              content: [{ type: "text" as const, text: "ok" }],
-              usage: { totalTokens: 1 },
-            };
+            return { text: "ok" };
           },
         },
       },
-      config: { model: "test-model" },
     } satisfies Parameters<typeof generateCandidates>[2];
 
     // Note: no `maxCandidates` field in the config object.

@@ -137,6 +137,23 @@ if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
   warn "Install them before running 'sffmc init' (auto-detect will warn again)."
 fi
 
+# --- dependencies --------------------------------------------------
+# The plugins import valibot / yaml / chokidar / quickjs-emscripten and the
+# workspace package @sffmc/utilities. A fresh clone has no node_modules, so a
+# plugin fails to load with "Unexpected while resolving package 'valibot'".
+# (@opencode/plugin is supplied by the host, not from disk.)
+if command -v bun >/dev/null 2>&1; then
+  info "Installing workspace dependencies (bun install)..."
+  if (cd "${SFFMC_INSTALL_DIR}" && bun install --frozen-lockfile >/dev/null 2>&1); then
+    ok "Dependencies installed"
+  else
+    warn "bun install failed — plugins may not load."
+    warn "  Re-run: cd ${SFFMC_INSTALL_DIR} && bun install"
+  fi
+else
+  warn "bun not found — skipping dependency install. Plugins cannot load without it."
+fi
+
 # --- init ---------------------------------------------------------
 CLI="${SFFMC_INSTALL_DIR}/bin/sffmc"
 if [ -x "${CLI}" ]; then
@@ -164,7 +181,7 @@ echo "     or type   ${CYAN}sffmc_health${RESET} in any OpenCode chat"
 echo ""
 echo "  ${BOLD}CLI reference:${RESET}"
 echo "    sffmc init          re-sync opencode.json"
-echo "    sffmc init --all    install all 5 packages (utilities is a library)"
+echo "    sffmc init --all    install every plugin package (utilities is a library)"
 echo "    sffmc update        git pull + re-init"
 echo "    sffmc doctor        run 9-check diagnostic"
 echo "    sffmc uninstall     remove all SFFMC entries from config"

@@ -17,7 +17,7 @@ orchestrator files (left) wire the helper modules (right) together:
 - `packages/runtime/src/concurrency.ts` - per-runtime `Concurrency` lock map; no module-level globals.
 - `packages/runtime/src/flush-manager.ts` - debounced journal flush; `FlushManager` class with scheduled flushes per runID + `clearAll()` on teardown.
 - `packages/runtime/src/counter-manager.ts` - `agentOpts` (concurrency caps, deadlines, token budgets).
-- `packages/runtime/src/event-emitter.ts` - typed events surface for `mergeHooks` consumers.
+- `packages/runtime/src/event-emitter.ts` - typed events surface for workflow observers.
 
 ### Sandbox helpers (5 modules, behind `SandboxServices` interfaces)
 

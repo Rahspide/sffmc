@@ -3,7 +3,9 @@
 
 import { readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { loadConfig, type PluginContext } from "@sffmc/utilities";
+import { Plugin } from "@opencode/plugin";
+import type { SffmcPlugin } from "@sffmc/utilities";
+import { loadConfig } from "@sffmc/utilities";
 
 // ---------------------------------------------------------------------------
 // v0.14.2 hardcoded values (kept verbatim for backward compatibility).
@@ -193,53 +195,77 @@ registry[__SET_COMPOSE_CONFIG_SYMBOL] = __setComposeConfig
 // Plugin entry point.
 // ---------------------------------------------------------------------------
 
-export const id = "@sffmc/cognition"
+/** v2 id. Unique per plugin: `ctx.storage` is scoped by it, so it must not
+ *  repeat the health pilot's `sffmc.cognition.health`. */
+export const id = "sffmc.cognition.compose"
 
-/** v0.14.3 second release: `server()` now resolves the skills directory
- *  and the valid skill list from config (`getComposeSkillsDir()` and
- *  `getComposeValidSkills()`). Both fall back to the v0.14.2
- *  hardcoded values when no `compose.skillsDir` is set in YAML, so the
- *  default behavior is unchanged. The `server()` function was already
- *  `async` in v0.14.2 (returned `Promise<…>`), so the `await
- *  getComposeValidSkills()` adds no new scheduling constraint. */
-export const server = async (_ctx: PluginContext) => {
-  const skillsDir = getComposeSkillsDir()
-  const validSkills = await getComposeValidSkills()
-  return {
-    tool: {
-      compose_skill: {
+/** Skill-name argument accepted by `compose_skill`. */
+interface ComposeSkillInput {
+  name?: string
+}
+
+/** v0.14.3 second release: `setup()` resolves the skills directory and the
+ *  valid skill list from config (`getComposeSkillsDir()` and
+ *  `getComposeValidSkills()`). Both fall back to the v0.14.2 hardcoded values
+ *  when no `compose.skillsDir` is set in YAML, so the default behavior is
+ *  unchanged.
+ *
+ *  v2: the v1 `tool: { compose_skill: { parameters, execute } }` map becomes
+ *  one `ctx.tool.transform` registration — `parameters` → `input` and the
+ *  returned string → `{ content }`. The registration is disposed on teardown. */
+export const plugin = Plugin.define({
+  id,
+  async setup(ctx) {
+    const skillsDir = getComposeSkillsDir()
+    const validSkills = await getComposeValidSkills()
+
+    const registration = await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "compose_skill",
         description:
           "Load a Compose Mode skill (verify/tdd/plan/etc) by name. Returns the skill's full markdown content.",
-        parameters: {
-          name: {
-            type: "string",
-            description: `Skill name: ${validSkills.join(", ")}`,
+        input: {
+          type: "object",
+          properties: {
+            name: {
+              type: "string",
+              description: `Skill name: ${validSkills.join(", ")}`,
+            },
           },
+          required: ["name"],
         },
-        execute: async ({ name }: { name: string }) => {
-          // `name` is `string` per the parameter type; the previous
-          // `typeof name !== "string"` guard was redundant with the
-          // type and is removed per the no-runtime-typeof rule.
+        async execute(input?: ComposeSkillInput) {
+          const name = input?.name
+          // The parameter schema marks `name` required; this guard covers a
+          // host or model that calls the tool without it.
           if (!name) {
-            return `Error: skill name is required`
+            return { content: "Error: skill name is required" }
           }
           if (!validSkills.includes(name)) {
-            return `Error: Unknown skill "${name}". Valid skills: ${validSkills.join(", ")}`
+            return {
+              content: `Error: Unknown skill "${name}". Valid skills: ${validSkills.join(", ")}`,
+            }
           }
           const filePath = join(skillsDir, `${name}.md`)
           try {
             const content = await readFile(filePath, "utf-8")
             if (content.length === 0) {
-              return `Error: skill '${name}' is empty (file has no content)`
+              return { content: `Error: skill '${name}' is empty (file has no content)` }
             }
-            return content
+            return { content }
           } catch (err) {
-            return `Error: failed to load skill '${name}': ${err instanceof Error ? err.message : String(err)}`
+            return {
+              content: `Error: failed to load skill '${name}': ${err instanceof Error ? err.message : String(err)}`,
+            }
           }
         },
-      },
-    },
-  }
-}
+      })
+    })
 
-export default { id, server }
+    return async () => {
+      await registration.dispose()
+    }
+  },
+} satisfies SffmcPlugin)
+
+export default plugin

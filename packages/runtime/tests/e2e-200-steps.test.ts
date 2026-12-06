@@ -18,19 +18,10 @@ process.env.XDG_DATA_HOME = tmpDir
 let counter = 0
 
 const mockCtx: PluginContext = {
-  projectRoot: "/tmp",
   config: {},
-  client: {
-    session: {
-      message: async () => {
-        counter++
-        return {
-          info: { tokens: { input: 10, output: 5 } },
-          content: [{ type: "text", text: `step-${counter}` }],
-          finalText: `step-${counter}`,
-        }
-      },
-    },
+  generate: async () => {
+    counter++
+    return { text: `step-${counter}`, tokens: { input: 10, output: 5 } }
   },
 }
 
@@ -96,19 +87,11 @@ describe("workflow 200-step E2E", () => {
   test("token cap (2M) trips with expensive calls", async () => {
     counter = 0
     const expensiveCtx: PluginContext = {
-      projectRoot: "/tmp",
       config: {},
-      client: {
-        session: {
-          message: async () => {
-            counter++
-            return {
-              info: { tokens: { input: 50000, output: 50000 } }, // 100k tokens each
-              content: [{ type: "text", text: "expensive" }],
-              finalText: "expensive",
-            }
-          },
-        },
+      generate: async () => {
+        counter++
+        // 100k tokens each — trips the 2M cap quickly.
+        return { text: "expensive", tokens: { input: 50000, output: 50000 } }
       },
     }
     const runtime = new WorkflowRuntime(expensiveCtx)

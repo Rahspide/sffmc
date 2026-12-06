@@ -64,9 +64,13 @@ export interface MaxModeResult {
 export interface PluginState {
   config: MaxModeConfig;
   restore: ReturnType<typeof createRestoreState>;
-  maxUsedThisSession: boolean;
-  /** Pending one-shot verdict per session. Consumed (and deleted) by whichever
-   *  chat transform fires  (system or messages) for that session.
+  /** Sessions that already ran `/max` since their last `/max execute`.
+   *  v2: the prompt hook fires for every admitted prompt, so the guard is
+   *  keyed per session — a global flag would let one session's `/max`
+   *  suppress another's. `/max execute` deletes the entry. */
+  maxUsedSessions: Set<string>;
+  /** Pending one-shot verdict per session. Consumed (and deleted) by the
+   *  single `context` callback for that session.
    *  Per-instance — was previously stashed on ctx (`pendingResults`), which
    *  leaked across sessions in long-running processes. */
   pendingResults: Map<string, MaxModeResult>;

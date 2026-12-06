@@ -4,22 +4,24 @@ Take a fresh OpenCode install from zero to "ran my first workflow and saved my o
 
 ## 1. What is SFFMC?
 
-SFFMC ("Some Features From MiMo Code") is a monorepo of **5 MIT-licensed OpenCode packages** that port the productivity wins from Xiaomi's MiMo-Code fork into vanilla OpenCode 1.17.6+ - no fork required, drop them in and they install as plugins. **Two are composite packages**: `@sffmc/safety` (5 governance features: rules, watchdog, auto-max, eos-stripper, log-whitelist) and `@sffmc/memory` (FTS5 recall + opt-in checkpoint/judge/dream). **Two are standalones**: `@sffmc/runtime` (sandboxed JavaScript orchestrator - spawns sub-tasks, fans out work in parallel, pipelines multi-step tasks so you can run 200+ step jobs without losing context or stuck in loops) and `@sffmc/cognition` (parallel drafts with a judge + 18 drop-in structured-workflow skills). The fifth is the SDK `@sffmc/utilities` - a library other packages depend on, not a plugin entry itself.
+SFFMC ("Some Features From MiMo Code") is a monorepo of **5 MIT-licensed OpenCode packages** that port the productivity wins from Xiaomi's MiMo-Code fork into vanilla OpenCode v2 - no fork required, drop them in and they install as plugins. **Two are composite packages**: `@sffmc/safety` (4 governance features: rules, watchdog, auto-max, log-whitelist) and `@sffmc/memory` (FTS5 recall + opt-in checkpoint/judge/dream). **Two are standalones**: `@sffmc/runtime` (sandboxed JavaScript orchestrator - spawns sub-tasks, fans out work in parallel, pipelines multi-step tasks so you can run 200+ step jobs without losing context or stuck in loops) and `@sffmc/cognition` (parallel drafts with a judge + 18 drop-in structured-workflow skills). The fifth is the SDK `@sffmc/utilities` - a library other packages depend on, not a plugin entry itself.
 
 ## 2. Prerequisites
 
 | Requirement | Minimum | Check |
 |—-|—-|—-|
-| OpenCode | 1.17.6 or newer | `opencode --version` |
-| Bun runtime | 1.0 or newer (for the plugin host) | `bun --version` |
+| OpenCode | v2 (2.4.x) | `opencode --version` |
+| Bun runtime | 1.3 or newer (for the plugin host) | `bun --version` |
 | Disk | ~50 MB for the plugin set | - |
 | Time | 2 minutes setup, 5 minutes to first run | - |
 
 SFFMC is developed and tested on Linux (CachyOS / Arch-based, systemd). The plugins themselves are plain TypeScript and run anywhere Bun does.
 
+> **Safety compatibility:** native `@sffmc/safety` requires OpenCode v2. Users who need the v1 safety entry or EOS-token stripping should use the published 0.16.5 release.
+
 ## 3. Install
 
-Add the SFFMC plugin paths to your `~/.config/opencode/opencode.json` under the `plugin` key. SFFMC is a monorepo of **5 packages** - **2 composites** (`@sffmc/safety`, `@sffmc/memory`) and **3 standalones** (`@sffmc/runtime`, `@sffmc/cognition`, `@sffmc/utilities`). Each composite bundles several sub-features (e.g. rules, watchdog, auto-max, eos-stripper, log-whitelist inside `@sffmc/safety`) into a single default export. Since v0.15.0 those sub-features ship as internal sub-modules of the parent composite and are no longer individually installable; pick the composite that owns the capability you want. `@sffmc/utilities` is a shared library used by the other packages and is not loaded as a plugin itself. The recommended way to install is via the `sffmc` CLI, which adds 4 installable plugins by default (2 composites + 2 most-used standalones):
+Add the SFFMC plugin **directories** to your `~/.config/opencode/opencode.json` under the `plugins` key. SFFMC is a monorepo of **5 packages** - **2 composites** (`@sffmc/safety`, `@sffmc/memory`) and **3 standalones** (`@sffmc/runtime`, `@sffmc/cognition`, `@sffmc/utilities`). Each composite bundles several sub-features (e.g. rules, watchdog, auto-max, log-whitelist inside `@sffmc/safety`) into a single default export. Since v0.15.0 those sub-features ship as internal sub-modules of the parent composite and are no longer individually installable; pick the composite that owns the capability you want. `@sffmc/utilities` is a shared library used by the other packages and is not loaded as a plugin itself. The recommended way to install is via the `sffmc` CLI, which adds 4 installable plugins by default (2 composites + 2 most-used standalones):
 
 ```bash
 # macOS / Linux
@@ -29,20 +31,26 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-Under the hood `install.sh` clones the repo to `~/.sffmc/plugins/sffmc` and runs `sffmc init`. To edit your plugin list manually, point each entry at a composite `src/index.ts` inside the monorepo:
+Under the hood `install.sh` clones the repo to `~/.sffmc/plugins/sffmc` and runs `sffmc init`. To edit your plugin list manually, point each entry at a plugin **directory** inside the monorepo:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/SFFMC/packages/safety/src/index.ts",
-    "file:///path/to/SFFMC/packages/memory/src/index.ts",
-    "file:///path/to/SFFMC/packages/runtime/src/index.ts",
-    "file:///path/to/SFFMC/packages/cognition/src/index.ts"
+  "plugins": [
+    "/path/to/SFFMC/packages/safety/src",
+    "/path/to/SFFMC/packages/memory/src",
+    "/path/to/SFFMC/packages/runtime/src",
+    "/path/to/SFFMC/packages/cognition/src/max-mode/src",
+    "/path/to/SFFMC/packages/cognition/src/compose/src",
+    "/path/to/SFFMC/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Restart OpenCode after editing. The composites load in the order listed; that order is intentional and verified - see [codemap.md#hook-categories](../codemap.md#hook-categories) for the hook category dispatch and `bun run audit:load-order` to re-run the conflict check. Sub-features within a composite are internal sub-modules, not separate entry points; for finer-grained behaviour edit the composite's config rather than installing it piecewise.
+v2 entries name **directories**, not files: the loader reads `index.ts` (or `server.ts`) from the directory root, and a path that points at a file is skipped with a log warning. Cognition is three plugins with three ids, so it takes three entries — `packages/cognition/src/index.ts` is an aggregator with no default export and is not loadable on its own. `file://` prefixes are accepted as well, and the object form `{"package": "...", "options": {}}` works too.
+
+Restart OpenCode after editing. The plugins load in the order listed; each registers its own hooks, and the host fans registrations out per plugin, so order only decides startup and teardown sequence. Sub-features within a composite are internal sub-modules, not separate entry points; for finer-grained behaviour edit the composite's config rather than installing it piecewise.
+
+`sffmc init` writes exactly these entries (`plugins` key, directories, three cognition paths). Details and the entry rules: [install.md](install.md).
 
 To verify they loaded, open an OpenCode session and call any tool. If `@sffmc/runtime` is active, you'll see `workflow` in the tool list.
 

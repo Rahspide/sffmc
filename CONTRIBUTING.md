@@ -2,10 +2,10 @@
 
 SFFMC is a monorepo of standalone OpenCode plugins. Each plugin:
 - Lives in its own directory under `packages/`
-- Exports a default `{ id, server }` from `src/index.ts`
+- Default-exports a native v2 plugin — `Plugin.define({ id, setup })` — from `src/index.ts`
 - Has its own README, tests (`src/index.test.ts` or `tests/`), and changelog entry in root `CHANGELOG.md`
 - Uses Bun as the runtime (Bun 1.3+, JavaScriptCore engine)
-- Targets OpenCode 1.17.x plugin SDK (and tracks upstream changes)
+- Targets the OpenCode v2 plugin SDK (`@opencode/plugin` 2.4.x) and tracks upstream changes
 
 ## Architecture: composite
 
@@ -28,6 +28,10 @@ cat > package.json <<'EOF'
   "version": "0.1.0",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
   "scripts": { "test": "bun test", "build": "tsc --noEmit" },
   "license": "MIT"
 }
@@ -40,21 +44,19 @@ mkdir src
 // SPDX-License-Identifier: MIT
 // @sffmc/my-feature - see ../../LICENSE
 
-import type { PluginContext } from "@sffmc/utilities"  // or your own interface
+import { Plugin } from "@opencode/plugin"
 
-export default {
+export default Plugin.define({
   id: "@sffmc/my-feature",
-  server: async (ctx: PluginContext) => {
-    return {
-      config: async (_cfg: unknown) => { /* startup */ },
-      "tool.execute.before": async (toolCtx, args) => { /* gate */ },
-      // ... other hooks
-    }
+  async setup(ctx) {
+    /* startup work: load files, open DB */
+    await ctx.tool.hook("execute.before", (event) => { /* gate */ })
+    return () => { /* optional cleanup */ }
   },
-}
+})
 ```
 
-Then add tests, README, and register in `~/.config/opencode/opencode.json` (or sandbox config) `plugin[]`.
+Local plugin paths in `plugins[]` name **directories**, not files: point at the folder that holds `index.ts` (or a `package.json` with `name` + `exports`). Then add tests and a README.
 
 ## Local testing
 
@@ -83,20 +85,22 @@ python3 scripts/audit-load-order.py
 The pre-commit hook is already configured in `.git/hooks/pre-commit`.
 
 The hook runs `bun run precommit` automatically before every commit.
-`bun run precommit` runs all 5 checks in sequence:
+`bun run precommit` runs these checks in sequence:
 1. `bun run typecheck` (must pass - no type errors across all packages)
-2. `bun run test` (must pass - all SFFMC-scoped tests via `bunfig.toml`)
+2. `bun run test:all` (must pass - every package test file, one run per file)
 3. `python3 scripts/audit-load-order.py` (must show 0 hook conflicts)
-4. `bun run audit:public` (must pass - no public/sensitive content in diffs)
-5. `bun run scripts/run-health.ts` (must pass - `sffmc_health` plugin check)
+4. `bun run audit:public` (must pass - no internal or non-public content in user-facing docs)
+5. `bun run audit:redos` (must pass - redaction rules stay ReDoS-safe)
+6. `bun run check:cleanroom` (must pass - no external plugin refs or internal paths)
+7. `bun run scripts/run-health.ts` (must pass - 13 plugin diagnostics)
 
-Bypass with `git commit --no-verify` (use sparingly - CI will catch it later if remote is set up).
+Bypass with `git commit --no-verify` (use sparingly - CI runs the same chain on pull requests).
 
 ## Local development install
 
 End users should follow the one-liner in [`docs/install.md`](docs/install.md).
-Contributors who want hot-reload of their in-progress edits should clone
-manually and add `file://` entries pointing at their working copy:
+Contributors who want their in-progress edits loaded should clone manually and
+point the `plugins` entries at their working copy:
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/dev/sffmc
@@ -104,21 +108,26 @@ cd ~/dev/sffmc
 bun install
 ```
 
-Then add the 3 composite plugin paths to `~/.config/opencode/opencode.json`:
+Then add the plugin directories to `~/.config/opencode/opencode.json`. OpenCode
+v2 entries are **directories** whose `index.ts` default-exports a plugin; a
+file path is skipped with a warning, and cognition takes three entries because
+it ships three plugin ids:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///home/you/dev/sffmc/packages/safety/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/memory/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/runtime/src/index.ts",
-    "file:///home/you/dev/sffmc/packages/cognition/src/index.ts"
+  "plugins": [
+    "/home/you/dev/sffmc/packages/safety/src",
+    "/home/you/dev/sffmc/packages/memory/src",
+    "/home/you/dev/sffmc/packages/runtime/src",
+    "/home/you/dev/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/dev/sffmc/packages/cognition/src/compose/src",
+    "/home/you/dev/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Restart OpenCode. Your local TypeScript changes hot-reload on the next
-OpenCode restart.
+`./bin/sffmc init --yes` writes exactly this for whatever directory you cloned
+into. Restart OpenCode to load your TypeScript changes.
 
 ## Testing plugin changes locally
 
@@ -139,27 +148,27 @@ OpenCode restart.
 ```md
 ## v0.X.Y - Short title (YYYY-MM-DD)
 
-- @sffmc/my-feature (W#) - one-line description
+- @sffmc/my-feature - one-line description
 - Other change
 ```
 
 ## Plugin SDK quick reference
 
-| Hook | Use for |
+| Need | v2 API |
 |---|---|
-| `config` | one-time startup work (load files, init DB) |
-| `event` | react to OpenCode events (session.created, etc.) |
-| `tool.execute.before` | gate or modify a tool call BEFORE it runs |
-| `tool.execute.after` | inspect or modify a tool's output AFTER it runs |
-| `experimental.chat.system.transform` | inject content into the LLM's system prompt |
-| `experimental.chat.messages.transform` | mutate the message array before the next LLM call |
-| `experimental.text.complete` | filter streaming text completions (EOS strip, etc.) |
-| `command.execute.before` | intercept slash commands (e.g. `/max`) |
-| `permission.ask` | replace OpenCode's permission prompt with your own |
-| `tool` | register a new LLM-callable tool (key = tool name) |
+| one-time startup work (load files, init DB) | code at the top of `setup(ctx)`; return a cleanup function |
+| react to OpenCode events (session.created, etc.) | `ctx.event.subscribe()` with an `AbortController` |
+| gate or modify a tool call before it runs | `ctx.tool.hook("execute.before", …)` |
+| inspect or modify a tool's output after it runs | `ctx.tool.hook("execute.after", …)` |
+| inject into the system prompt / mutate messages | `ctx.session.hook("context", …)` — edit `event.system` / `event.messages` |
+| intercept slash commands (e.g. `/max`) | `ctx.command.transform(…)` |
+| replace the permission prompt | `ctx.permission.hook("evaluate", …)` |
+| register a new LLM-callable tool | `ctx.tool.transform((editor) => editor.add({ name, … }))` |
+| per-plugin options | `ctx.options` |
+| durable plugin state | `ctx.storage` |
 
-**OpenCode 1.17.x gotcha**: the `tool` hook's **key** is the tool's name, NOT a `name` field inside the tool definition. Adding `name: "foo"` inside the object silently rejects the tool.
+**OpenCode v2 gotcha**: a tool's LLM-visible name is the `name` field passed to `editor.add({...})`; the transform editor rejects a definition without it.
 
 ## Release process
 
-See [RELEASE.md](RELEASE.md). v0.16.0 is the current release; future tags may be published per-plugin.
+See [RELEASE.md](RELEASE.md). v0.17.0 is the current release; future tags may be published per-plugin.

@@ -3,6 +3,7 @@
 
 import { DEFAULT_GRACE_PERIOD_MS, WORKFLOW_LIMITS } from "./constants.ts"
 import type { OutcomeStore } from "./outcome-store.ts"
+import type { McpServerSpec } from "./mcp-types.ts"
 
 /** JSON Schema object (loose form) — the shape of the optional `schema`
  *  field passed to `agent()`. Aliased for the no-unsafe-dictionary-type
@@ -145,11 +146,17 @@ export interface WorkflowConfig {
    *  runs past grace without a journal are marked 'crashed' (not resumable).
    *  Default: 300_000 (5 min). Cap: 24h. */
   gracePeriodMs: number
+  /** MCP servers the workflow runtime connects to with its own client.
+   *  `workflow.yaml` → `mcp:` is the authoritative source for a transport
+   *  (the v2 host list exposes names and statuses only). Tool names are
+   *  namespaced `<server>__<tool>`. See `mcp-discovery.ts`. Default: none. */
+  mcp: McpServerSpec[]
 }
 
 export const DEFAULT_WORKFLOW_CONFIG: WorkflowConfig = {
   ...WORKFLOW_LIMITS,
   gracePeriodMs: DEFAULT_GRACE_PERIOD_MS,
+  mcp: [],
 }
 
 /** Constraints for the sandbox execution environment. */

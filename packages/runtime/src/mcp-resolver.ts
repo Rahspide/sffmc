@@ -1,114 +1,105 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/runtime — see ../../LICENSE
 
-// Parent-context MCP tool discovery + INHERIT resolver.
+// Tool discovery + the INHERIT resolver.
 //
-// Extracted from mcp.ts so the two related pure functions live in one focused
-// module. `discoverParentTools` reads the parent OpenCode session's MCP
-// surface (3 sources in priority order); `resolveInheritedTools` is the
-// runtime-side helper that `callLLM` calls when forwarding opts.tools.
+// Two inventories exist and they answer different questions:
+//
+//  - HOST tools (`ctx.tool.list()` → port `toolList`): what OpenCode itself
+//    registered — file access, shell, search, and every MCP tool the host
+//    federates. These are handed to an LLM via `agent({ tools })`.
+//
+//  - SERVER tools (`mcp-registry.ts`): what the runtime's own MCP client can
+//    reach directly, named `server__tool`. These are what `mcp.call()` can
+//    dispatch.
+//
+// `resolveInheritedTools()` merges both: a workflow that says `tools:
+// "INHERIT"` means "everything the agent could plausibly use", and that is
+// host tools plus the runtime's own server tools. Duplicates collapse.
 //
 // Both functions are pure (no shared state) and SDK-agnostic — they operate on
-// the `RichPluginContext` shape exposed by `@sffmc/utilities`.
+// the `PluginContext` port from `runtime.ts` and the `McpToolRouter` from
+// `mcp-registry.ts`.
 
-import { createLogger, type RichPluginContext } from "@sffmc/utilities"
+import { createLogger } from "@sffmc/utilities"
 import * as v from "valibot"
+import type { PluginContext } from "./runtime.ts"
+import type { McpToolRouter } from "./mcp-registry.ts"
 import type { ResolvedTools, ToolWhitelist } from "./mcp-types.ts"
 
 const log = createLogger("workflow")
 
-/** Valibot schema for an array of tool-name strings — the canonical
- *  Source 1/2 array form that the parent SDK returns. */
+/** Valibot schema for the array of tool names `ctx.toolList()` resolves to. */
 const ToolNameArraySchema = v.array(v.string())
 
-/** Valibot schema for the object form (Map of name→descriptor) — any
- *  non-null object with string keys is treated as a tool-name bag. */
-const ToolNameRecordSchema = v.record(v.string(), v.unknown())
+/** Alias for `ctx.toolList()`'s return type, derived from the schema above. */
+export type ToolListResult = v.InferOutput<typeof ToolNameArraySchema>
 
-/** Valibot schema for the SDK's `client.tool.list()` return shape. The
- *  SDK returns either an array of tool names or a record of name →
- *  descriptor; the union captures both forms. The schema is the source
- *  of truth — the alias is derived from it. */
-const ToolListResultSchema = v.union([
-  ToolNameArraySchema,
-  ToolNameRecordSchema,
-]);
-
-/** Alias for the SDK's `client.tool.list()` return type. Aliased so the
- *  no-unknown-returns rule sees a domain-named type at the function
- *  position; the underlying value is the union of the two tool-list
- *  shapes, narrowed from the SDK's opaque value. */
-export type ToolListResult = v.InferOutput<typeof ToolListResultSchema>;
-
-/** Discover the MCP tool set the parent OpenCode session currently exposes.
- *  Three sources, in priority order:
- *   1) `ctx.tools` — array of tool descriptors / names (preferred)
- *   2) `ctx.client.tool.list()` — async SDK method (if available)
- *   3) null — parent has no MCP surface; INHERIT falls through to the SDK
- *      which will resolve against its actor row (or fail at SDK level).
+/** Discover the host's tool set (`ctx.tool.list()`).
  *
  *  Returns the resolved array of tool names, or null when no discovery
  *  surface is available. `null` is distinct from `[]` — the latter means
- *  the parent explicitly has no MCP tools; null means "unknown, defer to SDK". */
+ *  the parent explicitly has no tools; null means "unknown". */
 export async function discoverParentTools(
-  ctx: RichPluginContext,
+  ctx: PluginContext,
 ): Promise<string[] | null> {
-  // Source 1: ctx.tools — pre-resolved list (preferred path).
-  // SAFETY: ctx typed at SDK boundary; inline shape declares optional .tools field
-  const ctxTools = (ctx as { tools?: unknown }).tools
-  if (v.is(ToolNameArraySchema, ctxTools)) {
-    return [...ctxTools]
-  }
-  if (v.is(ToolNameRecordSchema, ctxTools)) {
-    const names = Object.keys(ctxTools)
-    if (names.length > 0) return names
-  }
+  const list = ctx.toolList
+  if (!list) return null
 
-  // Source 2: ctx.client.tool.list() — SDK method (may or may not exist
-  // depending on OpenCode version). Returned async; swallow rejections.
-  // SAFETY: ctx.client typed at SDK boundary; inline shape declares optional .tool.list() surface. The return type uses the `ToolListResult` alias (a Valibot-derived union of the two tool-list shapes) to satisfy the no-unknown-returns rule.
-  const client = ctx.client as
-    | { tool?: { list?: () => Promise<ToolListResult> } }
-    | undefined
-  if (client?.tool?.list) {
-    try {
-      const raw = await client.tool.list()
-      if (v.is(ToolNameArraySchema, raw)) {
-        return [...raw]
-      }
-      if (v.is(ToolNameRecordSchema, raw)) {
-        return Object.keys(raw)
-      }
-    } catch (e) {
-      log.debug("ctx.client.tool.list() failed; falling back:", e)
+  try {
+    const raw = await list()
+    if (!v.is(ToolNameArraySchema, raw)) {
+      log.debug("ctx.toolList() returned a non string[] value; ignoring")
+      return null
     }
+    return [...raw]
+  } catch (e) {
+    log.debug("ctx.toolList() failed; falling back:", e)
+    return null
   }
-
-  // Source 3: defer to parent SDK (the `"INHERIT"` literal is what the SDK
-  // itself recognizes — see actor/schema.ts:19 in MiMo-Code).
-  return null
 }
 
-/** Resolve `opts.tools === "INHERIT"` against the parent context.
+/** Discover the runtime's own MCP server tools (`server__tool`).
+ *
+ *  Returns `[]` — not null — when the router has nothing: an empty catalogue
+ *  is a fact ("no server tools"), while a failed listing already produced a
+ *  logged warning inside the registry and its servers are skipped there. */
+export async function discoverServerTools(
+  router: McpToolRouter,
+): Promise<string[]> {
+  try {
+    return [...(await router.listTools())]
+  } catch (e) {
+    log.debug("MCP server tool discovery failed; ignoring:", e)
+    return []
+  }
+}
+
+/** Resolve `opts.tools === "INHERIT"` against both inventories.
  *  Returns either a concrete `string[]` (the discovered tools) or the literal
- *  `"INHERIT"` sentinel when no discovery surface is available (the SDK
- *  resolves it itself).
+ *  `"INHERIT"` sentinel when host discovery is unavailable and no server tools
+ *  exist.
  *
  *  When `opts.tools` is an array, returns a shallow copy (so callers can
  *  freely mutate without surprising the workflow script). */
 export async function resolveInheritedTools(
   optsTools: ToolWhitelist | undefined,
-  ctx: RichPluginContext,
+  ctx: PluginContext,
+  router?: McpToolRouter,
 ): Promise<ResolvedTools> {
-  // undefined → keep the existing "no caller preference" path: the SDK
-  // receives the literal "INHERIT" sentinel (same as before MCP integration).
+  // undefined → keep the existing "no caller preference" path: the literal
+  // "INHERIT" sentinel is returned unchanged.
   if (optsTools === undefined) return "INHERIT"
 
   // Explicit array → forward a shallow copy.
   if (Array.isArray(optsTools)) return [...optsTools]
 
-  // Literal "INHERIT" → try to resolve against parent context.
-  const discovered = await discoverParentTools(ctx)
-  if (discovered === null) return "INHERIT" // parent surface unknown → let SDK resolve
-  return discovered
+  // Literal "INHERIT" → resolve against host + server inventories.
+  const host = await discoverParentTools(ctx)
+  const servers = router === undefined ? [] : await discoverServerTools(router)
+
+  if (host === null && servers.length === 0) return "INHERIT" // nothing known
+  const merged = new Set<string>(host ?? [])
+  for (const name of servers) merged.add(name)
+  return [...merged]
 }

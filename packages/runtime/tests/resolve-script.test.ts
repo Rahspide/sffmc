@@ -19,15 +19,7 @@ import { WorkflowPersistence } from "../src/persistence.ts"
 
 const mockCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 100, output: 50 } },
-        content: [{ type: "text", text: "mock LLM response" }],
-        finalText: "mock LLM response",
-      }),
-    },
-  },
+  generate: async () => ({ text: "mock LLM response", tokens: { input: 100, output: 50 } }),
 }
 
 const p = new WorkflowPersistence({ dataDir: tmpDir })

@@ -58,6 +58,10 @@ export interface IRunCompleter {
 export interface IMcpDispatcher {
   list(entry: InternalRunEntry): Promise<string[]>
   call(entry: InternalRunEntry, name: string, args: JsonValue): Promise<JsonValue>
+  /** Close every MCP connection the dispatcher opened (the runtime owns its
+   *  own client since wave 2e, so teardown must release child processes and
+   *  HTTP sessions). */
+  close(): Promise<void>
 }
 
 /** Narrow surface of `AgentPrimitive` that the orchestrator uses. */

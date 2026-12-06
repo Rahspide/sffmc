@@ -1,170 +1,153 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/safety — see ../../LICENSE
 //
-// v0.14.10 regression test for Bug 3b: state.sessions Map was leaking
-// forever in long-running daemons. resetSession clears inner counters
-// (failCount, triggered) but does NOT delete the outer Map entry, so
-// every unique sessionID permanently added a SessionState to
-// state.sessions.
+// Bug 3b regression coverage, migrated to native v2 events.
 //
-// Fix: SESSION_CREATED handler now deletes any existing entry then
-// recreates fresh via getOrCreateSession, giving a true clean slate.
-//
-// These tests use the test-only _getSessionCount() helper on the hooks
-// object to verify the Map stays bounded for repeated sessionIDs.
+// The old test inspected state.sessions.size through a test-only inspector.
+// That inspector is gone with the v1 hook object, so the leak fix is covered
+// behaviourally instead: session.created must reset failCount, pending triggers
+// and the per-session cap, and distinct sessions must stay independent.
 
-import { describe, it, expect, jest, beforeAll, afterAll } from "bun:test";
-import { mkdirSync, unlinkSync, existsSync } from "fs";
-import { homedir } from "os";
-import { resolve } from "path";
-import * as v from "valibot";
+import { describe, it, expect, beforeAll, afterAll } from "bun:test"
+import { existsSync, mkdirSync, unlinkSync } from "node:fs"
+import { homedir } from "node:os"
+import { resolve } from "node:path"
 
-const testConfigDir = resolve(homedir(), ".config/SFFMC");
-const testConfigPath = resolve(testConfigDir, "auto-max.yaml");
+const configDir = resolve(homedir(), ".config/SFFMC")
+const configPath = resolve(configDir, "auto-max.yaml")
 
-async function importFresh(suffix: string): Promise<typeof import("../src/auto-max/index")> {
-  return await import(`../../src/auto-max/index.ts?cachebust=${Date.now()}-${suffix}`);
+function removeConfig(): void {
+  if (existsSync(configPath)) unlinkSync(configPath)
 }
 
-describe("Bug 3b fix — state.sessions Map stays bounded across SESSION_CREATED", () => {
-  let warnSpy: ReturnType<typeof jest.spyOn>;
+async function boot() {
+  const { registerAutoMax } = await import("../../src/auto-max/index.ts")
+  const { createFakeV2Context, makeSessionContext, makeSessionPrompt } = await import("../_fake-v2-ctx.ts")
+  const fake = createFakeV2Context({ directory: "/tmp/test-project" })
+  await registerAutoMax(fake.ctx, fake.signal)
+  return { fake, makeSessionContext, makeSessionPrompt }
+}
 
+function completed(sid: string) {
+  return {
+    tool: "bash",
+    sessionID: sid,
+    agent: "build",
+    messageID: `${sid}-message`,
+    id: `${sid}-call`,
+    codemode: false,
+    input: { command: "run" },
+    status: "completed",
+    result: { output: "ENOENT: no such file" },
+  }
+}
+
+function created(sid: string) {
+  return {
+    id: `event-${sid}`,
+    created: 1,
+    type: "session.created",
+    durable: { aggregateID: sid, seq: 1, version: 1 },
+    data: { sessionID: sid, projectID: "p", location: {}, slug: sid, version: "1" },
+  }
+}
+
+async function drive(fake: Awaited<ReturnType<typeof boot>>["fake"], sid: string, count: number) {
+  for (let i = 0; i < count; i++) await fake.runToolAfter(completed(sid))
+}
+
+describe("Native auto-max session lifecycle", () => {
   beforeAll(() => {
-    mkdirSync(testConfigDir, { recursive: true });
-    if (existsSync(testConfigPath)) unlinkSync(testConfigPath);
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-  });
+    mkdirSync(configDir, { recursive: true })
+    removeConfig()
+  })
+  afterAll(removeConfig)
 
-  afterAll(() => {
-    if (warnSpy) warnSpy.mockRestore();
-    if (existsSync(testConfigPath)) unlinkSync(testConfigPath);
-  });
+  it("repeated session.created for the same id starts from a clean counter", async () => {
+    const { fake, makeSessionContext } = await boot()
+    const sid = "bug3b-reuse"
 
-  it("SESSION_CREATED with the same sessionID twice leaves state.sessions with 1 entry (not 2)", async () => {
-    const mod = await importFresh("reuse-sid");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
+    await fake.emit(created(sid))
+    await fake.emit(created(sid))
+    await fake.emit(created(sid))
 
-    const sid = "bug3b-reuse-sid";
-    expect(hooks._getSessionCount()).toBe(0);
+    await drive(fake, sid, 2)
+    const below = makeSessionContext(sid)
+    await fake.runSessionContext(below)
+    expect(below.system).toHaveLength(1)
 
-    await hooks.event!({ event: "session.created", sessionID: sid });
-    expect(hooks._getSessionCount()).toBe(1);
+    await drive(fake, sid, 1)
+    const at = makeSessionContext(sid)
+    await fake.runSessionContext(at)
+    expect(at.system).toHaveLength(2)
+    expect(at.system[1].text).toContain("AUTO-MAX TRIGGERED")
 
-    // Reusing the same sessionID must NOT add another entry.
-    await hooks.event!({ event: "session.created", sessionID: sid });
-    expect(hooks._getSessionCount()).toBe(1);
+    fake.abort()
+  })
 
-    // Third reuse — still 1.
-    await hooks.event!({ event: "session.created", sessionID: sid });
-    expect(hooks._getSessionCount()).toBe(1);
-  });
+  it("session.created clears a pending trigger", async () => {
+    const { fake, makeSessionContext } = await boot()
+    const sid = "bug3b-pending"
 
-  it("SESSION_CREATED with different sessionIDs adds entries (existing behavior preserved)", async () => {
-    const mod = await importFresh("distinct-sids");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
+    await drive(fake, sid, 3)
+    await fake.emit(created(sid))
 
-    expect(hooks._getSessionCount()).toBe(0);
+    const context = makeSessionContext(sid)
+    await fake.runSessionContext(context)
+    expect(context.system).toHaveLength(1)
 
-    await hooks.event!({ event: "session.created", sessionID: "alpha" });
-    await hooks.event!({ event: "session.created", sessionID: "beta" });
-    await hooks.event!({ event: "session.created", sessionID: "gamma" });
+    fake.abort()
+  })
 
-    expect(hooks._getSessionCount()).toBe(3);
-  });
+  it("an admitted /max reset before context drops the pending escalation", async () => {
+    const { fake, makeSessionContext, makeSessionPrompt } = await boot()
+    const sid = "bug3b-max-pending"
 
-  it("SESSION_CREATED with reused sessionID resets cap so a fresh trigger can fire", async () => {
-    // Pre-fix, resetSession cleared failCount + triggered but left
-    // maxCallsThisSession at 1, which (with cap=1) blocked the next
-    // trigger. Post-fix, the new SessionState has maxCallsThisSession=0,
-    // so the cap is rearmed. This is observable via the TRIGGERED log.
-    const mod = await importFresh("cap-rearm");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
+    await drive(fake, sid, 3)
+    await fake.runSessionPrompt(makeSessionPrompt(sid, "/max"))
 
-    const triggerMessages: string[] = [];
-    warnSpy.mockImplementation((...args: unknown[]) => {
-      const msg = args.map(a => v.is(v.string(), a) ? a : "").join(" ");
-      if (msg.includes("[auto-max] TRIGGERED:")) triggerMessages.push(msg);
-    });
+    const context = makeSessionContext(sid)
+    await fake.runSessionContext(context)
+    expect(context.system).toHaveLength(1)
+    expect(context.system.map((part: { text: string }) => part.text).join("\n")).not.toContain(
+      "AUTO-MAX TRIGGERED",
+    )
 
-    const sid = "bug3b-cap-rearm";
+    fake.abort()
+  })
 
-    // First lifecycle: create session, hit threshold, trigger fires.
-    await hooks.event!({ event: "session.created", sessionID: sid });
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c1-${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
-    expect(triggerMessages.length).toBe(1);
+  it("session.created re-arms the cap for a reused id", async () => {
+    const { fake, makeSessionContext } = await boot()
+    const sid = "bug3b-cap-rearm"
 
-    // Reuse the same sessionID — fresh SessionState means cap is reset.
-    await hooks.event!({ event: "session.created", sessionID: sid });
+    await drive(fake, sid, 3)
+    const first = makeSessionContext(sid)
+    await fake.runSessionContext(first)
+    expect(first.system).toHaveLength(2)
 
-    // Second lifecycle: should fire a SECOND trigger because the new
-    // SessionState has maxCallsThisSession=0 (not 1).
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `c2-${i}` },
-        { output: "ENOENT: no such file" },
-      );
-    }
-    expect(triggerMessages.length).toBe(2);
+    await fake.emit(created(sid))
 
-    // Map is still size 1 — no leak.
-    expect(hooks._getSessionCount()).toBe(1);
-  });
+    await drive(fake, sid, 3)
+    const second = makeSessionContext(sid)
+    await fake.runSessionContext(second)
+    expect(second.system).toHaveLength(2)
 
-  it("SESSION_CREATED with reused sessionID clears inner failCount", async () => {
-    // Observable: if we record 3 bash failures (failCount = 3), then
-    // reuse the sessionID via SESSION_CREATED, then record ONE more
-    // failure, failCount should be 1 (fresh). If the old state was
-    // retained (failCount not cleared), it would be 4 — and a second
-    // tool.execute.after would fire TRIGGERED. We assert no TRIGGERED
-    // after the reset.
-    const mod = await importFresh("fail-count-clear");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
-    });
+    fake.abort()
+  })
 
-    const triggerMessages: string[] = [];
-    warnSpy.mockImplementation((...args: unknown[]) => {
-      const msg = args.map(a => v.is(v.string(), a) ? a : "").join(" ");
-      if (msg.includes("[auto-max] TRIGGERED:")) triggerMessages.push(msg);
-    });
+  it("distinct sessions are independent", async () => {
+    const { fake, makeSessionContext } = await boot()
 
-    const sid = "bug3b-clear-counts";
+    await drive(fake, "alpha", 3)
+    const alpha = makeSessionContext("alpha")
+    await fake.runSessionContext(alpha)
+    expect(alpha.system).toHaveLength(2)
 
-    await hooks.event!({ event: "session.created", sessionID: sid });
-    for (let i = 0; i < 3; i++) {
-      await hooks["tool.execute.after"]!(
-        { tool: "bash", sessionID: sid, callID: `a-${i}` },
-        { output: "ENOENT" },
-      );
-    }
-    expect(triggerMessages.length).toBe(1);
+    await drive(fake, "beta", 2)
+    const beta = makeSessionContext("beta")
+    await fake.runSessionContext(beta)
+    expect(beta.system).toHaveLength(1)
 
-    // Reset via SESSION_CREATED.
-    await hooks.event!({ event: "session.created", sessionID: sid });
-
-    // One failure should NOT be enough to trigger (fresh failCount = 1).
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: sid, callID: "b-0" },
-      { output: "ENOENT" },
-    );
-    expect(triggerMessages.length).toBe(1);
-
-    // Map still size 1.
-    expect(hooks._getSessionCount()).toBe(1);
-  });
-});
+    fake.abort()
+  })
+})

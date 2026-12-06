@@ -5,10 +5,11 @@ import { normalizeCommand } from "./normalize";
 import { anchoredTest } from "./compileRules";
 
 /** Tool-call arguments relevant to the safety gate. Only the keys the
- *  gate actually inspects (command for `bash`, file paths for
+ *  gate actually inspects (command for `bash`/`shell`, file paths for
  *  `path_outside` checks) are typed; other tool-specific fields are
  *  not part of the gate's contract. */
 export interface ToolArgs {
+  /** Command string of `bash` or the native v2 `shell` alias. */
   command?: string;
   filePath?: string;
   path?: string;
@@ -16,6 +17,18 @@ export interface ToolArgs {
   from?: string;
   to?: string;
   workdir?: string;
+}
+
+/**
+ * Canonical identity for tool names the gate treats alike. The native v2
+ * `shell` tool exposes the same command contract as `bash`, so RESTRICTIVE
+ * rules (deny/ask) written for either name apply to both. Allow rules keep
+ * exact-name matching to prevent cross-name widening; callers must pair this
+ * canonical comparison with the exact-name guard for `allow`. Every other
+ * name is returned unchanged — custom tools keep their own identity.
+ */
+export function canonicalToolName(toolName: string): string {
+  return toolName === "shell" ? "bash" : toolName;
 }
 
 /**
@@ -67,7 +80,11 @@ export function evaluate(
     //
     // Mutating fresh locals (not the caller's object) keeps the API
     // total without side effects on the caller's args.
-    const isBash = toolName === "bash" && v.is(v.string(), args?.command);
+    // `shell` is the native v2 alias of `bash`: same command contract,
+    // same inspection. Every other tool keeps its own identity.
+    const canonicalTool = canonicalToolName(toolName);
+    const isBash =
+      canonicalTool === "bash" && v.is(v.string(), args?.command);
     // SAFETY: `isBash` guard above guarantees `args?.command` is a string; the non-null assertion + cast re-state the documented command-string shape
     const rawCommand = isBash ? (args!.command as string) : null;
     const normalizedArgs = isBash
@@ -79,10 +96,34 @@ export function evaluate(
       : rulesInput;
 
     for (const rule of compiled) {
-      if (rule.match.tool !== toolName) continue;
+      // Deny/ask are symmetric across the `bash`/`shell` alias: a restrictive
+      // rule for either name applies to both. Allow entries keep exact-name
+      // matching, so a `shell` allow can never widen a `bash` call (or the
+      // reverse) and shadow a later restrictive rule.
+      if (
+        canonicalToolName(rule.match.tool) !== canonicalTool ||
+        (rule.action === "allow" && rule.match.tool !== toolName)
+      )
+        continue;
+
+      // A restrictive rule that failed to compile is kept so it can fail
+      // closed here. Dropping it during compile silently allowed the call.
+      if (rule.invalid) {
+        return {
+          action: "deny",
+          reason: `malformed rule (${rule.invalid}) — failing closed`,
+        };
+      }
 
       if (rule.commandMatch) {
-        if (isBash) {
+        // Command-conditioned allow is a legacy-bash capability (BASE): it is
+        // confirmed only when the incoming tool is literally `bash`. A native
+        // `shell` command-bearing allow cannot be confirmed, so it falls
+        // through to the skip below and never newly authorizes a shell call.
+        // Restrictive deny/ask still inspect the actual shell command.
+        const canInspectCommand =
+          isBash && (rule.action !== "allow" || toolName === "bash");
+        if (canInspectCommand) {
           const phase = rule.commandMatch.phase ?? "normalized";
           if (phase === "raw") {
             if (
@@ -107,13 +148,43 @@ export function evaluate(
               reason: `command matches "${rule.commandMatch.source}"`,
             };
           }
+          continue;
         }
-        continue;
+        // The rule matches this tool but its required command cannot be
+        // inspected. A restrictive rule must fail closed; an allow rule
+        // cannot be confirmed, so keep looking (no bad-input message for an
+        // unconfirmed native-shell command-bearing allow).
+        if (rule.action === "allow") continue;
+        return {
+          action: "deny",
+          reason: `cannot inspect command for "${toolName}" — failing closed`,
+        };
       }
 
       if (rule.match.path_outside) {
-        const candidatePaths = extractPaths(normalizedArgs);
-        const anyOutside = candidatePaths.some((p) => !isInside(projectRoot, p));
+        const scan = extractPaths(normalizedArgs);
+        // A supplied relevant path field must be well-formed. This rejects
+        // non-strings, arrays containing non-strings, and empty strings for
+        // restrictive rules. An allow rule cannot be confirmed, so it is
+        // skipped instead of being treated as a match.
+        if (scan.malformed) {
+          if (rule.action === "allow") continue;
+          return {
+            action: "deny",
+            reason: `malformed path value for "${toolName}" — failing closed`,
+          };
+        }
+        if (scan.paths.length === 0) {
+          // `bash`/`shell` have no required path argument (workdir is
+          // optional), so an omitted workdir is allowed. Other tools with a
+          // restrictive path rule fail closed when the path is absent.
+          if (rule.action === "allow" || canonicalTool === "bash") continue;
+          return {
+            action: "deny",
+            reason: `cannot inspect path for "${toolName}" — failing closed`,
+          };
+        }
+        const anyOutside = scan.paths.some((p) => !isInside(projectRoot, p));
         if (anyOutside) {
           return {
             action: rule.action,
@@ -149,21 +220,41 @@ function isRules(input: CompiledRule[] | Rules): input is Rules {
   return !Array.isArray(input) && v.is(v.object({}), input) && "rules" in input;
 }
 
-function extractPaths(args: ToolArgs | undefined): string[] {
-  const paths: string[] = [];
-  if (!args || !v.is(v.object({}), args)) return paths;
+interface PathScan {
+  paths: string[];
+  malformed: boolean;
+}
 
+function extractPaths(args: ToolArgs | undefined): PathScan {
+  const paths: string[] = [];
+  if (!args || !v.is(v.object({}), args)) return { paths, malformed: false };
+
+  let malformed = false;
   const pathKeys: (keyof ToolArgs)[] = ["filePath", "path", "paths", "from", "to", "workdir"];
   for (const pathKey of pathKeys) {
     const argValue = args[pathKey];
-    if (v.is(v.string(), argValue)) paths.push(argValue);
-    if (Array.isArray(argValue)) {
+    if (argValue === undefined) continue;
+
+    // Declared shape: `paths` is string | string[]; every other path field
+    // is a single string. Anything else supplied is malformed.
+    if (pathKey === "paths" && Array.isArray(argValue)) {
       for (const pathItem of argValue) {
-        if (v.is(v.string(), pathItem)) paths.push(pathItem);
+        if (!v.is(v.string(), pathItem) || pathItem.trim().length === 0) {
+          malformed = true;
+          break;
+        }
+        paths.push(pathItem);
       }
+      continue;
     }
+
+    if (!v.is(v.string(), argValue) || argValue.trim().length === 0) {
+      malformed = true;
+      continue;
+    }
+    paths.push(argValue);
   }
-  return paths;
+  return { paths, malformed };
 }
 
 function isInside(root: string, target: string): boolean {

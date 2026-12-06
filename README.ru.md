@@ -14,7 +14,6 @@
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
-[![Tests](https://img.shields.io/badge/tests-1946%20passing-22c55e?logo=vitest&logoColor=22c55e)](./CONTRIBUTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
 
@@ -27,15 +26,21 @@
 ## ⚡ TL;DR
 
 ```bash
-# 1. Установи все 5 пакетов
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+# 0. Нужен OpenCode 2.4.x, bun и jq
+# 1. Клонируй репозиторий
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 
-# 2. Добавь в ~/.config/opencode/opencode.json
+# 2. Если конфига ещё нет, создай его и дай CLI дописать плагины
+test -f ~/.config/opencode/opencode.json || { mkdir -p ~/.config/opencode && echo '{}' > ~/.config/opencode/opencode.json; }
+./bin/sffmc init --yes
+
 # 3. Перезапусти OpenCode
 # 4. Проверь
+./bin/sffmc doctor
 ```
 
-Готово. Без форка, без патчей, без пересборки.
+`init` пишет ключ `plugins` с шестью **каталогами** плагинов: safety, memory, runtime и cognition трижды (это три плагина с тремя id). В сессии инструмент `sffmc_health` прогоняет 13 диагностик. Готово. Без форка, без патчей, без пересборки. Полный гайд: [docs/install.md](./docs/install.md).
 
 ---
 
@@ -119,7 +124,7 @@ FTS5-поиск, checkpoint-журналирование, dream-консолид
 | [`@sffmc/safety`](./packages/safety) | Watchdog, safety gates, auto-max | **Composite** plugin | ![npm](https://img.shields.io/npm/v/@sffmc/safety?color=f59e0b) |
 | [`@sffmc/utilities`](./packages/utilities) | Общий SDK — config, event-bus, hooks, paths | Library (без plugin slot) | ![npm](https://img.shields.io/npm/v/@sffmc/utilities?color=f59e0b) |
 
-> **Composite** плагины могут читать состояние других SFFMC-плагинов, но писать только в свой слот. `utilities` потребляется остальными четырьмя и никогда не появляется в твоём `plugin` массиве.
+> **Composite** плагины могут читать состояние других SFFMC-плагинов, но писать только в свой слот. `utilities` потребляется остальными четырьмя и никогда не появляется в твоём массиве `plugins`.
 
 ---
 
@@ -127,32 +132,48 @@ FTS5-поиск, checkpoint-журналирование, dream-консолид
 
 Выбери способ установки, который тебе подходит:
 
-### Вариант A — npm (самый простой)
+### Вариант A — `sffmc init` (самый простой)
+
+Склонируй репо и дай CLI прописать конфиг:
 
 ```bash
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
+./bin/sffmc init --yes
 ```
 
-Добавь четыре плагина в `~/.config/opencode/opencode.json` (порядок важен — composites первыми):
+`init` требует `jq` и существующий `~/.config/opencode/opencode.json`; если
+OpenCode ещё не запускался, создай пустой файл (`echo '{}' > ...`).
+
+OpenCode v2 читает ключ `plugins`, и каждая запись — **директория**, чей
+`index.ts` экспортирует плагин по умолчанию. `init` дописывает шесть записей:
+safety, memory, runtime и cognition трижды, потому что у cognition три
+независимых plugin id:
 
 ```jsonc
 {
-  "plugin": [
-    "@sffmc/safety",    // composite: ловит деструктивные операции
-    "@sffmc/memory",    // composite: подгружает прошлый контекст
-    "@sffmc/runtime",   // standalone: workflow engine
-    "@sffmc/cognition"  // standalone: max-mode рассуждения
+  "plugins": [
+    "/home/you/.sffmc/plugins/sffmc/packages/safety/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/memory/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/runtime/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/compose/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
+Путь к файлу (`.../src/index.ts`) v2 молча пропускает, а установка npm-пакетов
+по имени пока не работает: в опубликованных тарболах зависимость объявлена как
+`workspace:*`. Подробности — в [docs/install.md](./docs/install.md).
+
 Перезапусти OpenCode. Проверь установку:
 
-```
-/sffmc_health
+```bash
+./bin/sffmc doctor
 ```
 
-В терминале должны пробежать 13 диагностик. ✅
+В сессии инструмент `sffmc_health` прогоняет 13 диагностик. ✅
 
 ### Вариант B — one-liner (клонирует репо + авто-конфигурирует)
 
@@ -164,14 +185,14 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-Скрипт клонирует репо, запускает `sffmc init` и правит `opencode.json` за тебя. Целевую ветку можно переопределить через `SFFMC_VERSION=v0.16.3`.
+Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Ветку или тег можно переопределить через `SFFMC_VERSION` (теги до `v0.16.5` относятся к линии, совместимой с v1).
 
 ### Вариант C — из исходников
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
 cd ~/.sffmc/plugins/sffmc
-./install.sh
+./install.sh          # bun install + sffmc init
 ```
 
 > 📖 **Полный гайд** (пиннинг версий, troubleshooting, платформенные заметки):
@@ -185,12 +206,12 @@ cd ~/.sffmc/plugins/sffmc
 
 | Команда | Что делает |
 |---|---|
-| `sffmc init` | Ре-синк `opencode.json` с 4 плагинами |
-| `sffmc init --all` | Установить все 5 пакетов (включая `utilities` library) |
+| `sffmc init` | Ре-синк `opencode.json` со всеми четырьмя пакетами плагинов (шесть записей-директорий) |
+| `sffmc init --all` | Тот же набор — все устанавливаемые пакеты плагинов (`utilities` — библиотека) |
 | `sffmc init --yes` | Пропустить подтверждение |
 | `sffmc update` | `git pull` + повторный `init` |
 | `sffmc doctor` | Запустить 9-check диагностику |
-| `sffmc uninstall` | Удалить все SFFMC-записи из `opencode.json` |
+| `sffmc uninstall` | Удалить все SFFMC-записи из `plugins` |
 
 > 💡 Запускай `sffmc doctor` после любого апгрейда OpenCode — он ловит проблемы с порядком загрузки плагинов, пропавшие зависимости и config-drift.
 
@@ -205,14 +226,7 @@ SFFMC следует **composite pattern**:
 
 ![Architecture diagram](./docs/assets/architecture.svg)
 
-**Hook-категории** (диспатчатся через `mergeHooks` из `@sffmc/utilities`):
-
-| Категория | Семантика | Ключи |
-|---|---|---|
-| `TRANSFORM` | Цепочка (первый → последний) | `experimental.chat.messages.transform`, `experimental.chat.system.transform`, `experimental.text.complete` |
-| `GATE` | Первый truthy побеждает | `tool.execute.before`, `tool.execute.after`, `permission.ask`, `command.execute.before` |
-| `SIDE_EFFECT` | Все бегут, возврат игнорируется | `config`, `event`, `experimental.session.start`, `experimental.session.end` |
-| `tool` | Последний побеждает + warn | регистрация определений tools |
+**Регистрация хуков (OpenCode v2):** плагин регистрирует хуки внутри `Plugin.define({ id, setup(ctx) })`, на том домене, который владеет операцией — `ctx.session.hook("context", …)`, `ctx.tool.hook("execute.before", …)`, `ctx.event.subscribe()`, `ctx.tool.transform(…)`. Хост разводит регистрации по плагинам и снимает их при выгрузке, поэтому несколько плагинов могут висеть на одной операции без слияния, сортировки и перезаписи колбэков друг друга.
 
 > 📖 **Полный SDK-референс**: [CONTRIBUTING.md →](./CONTRIBUTING.md)
 
@@ -228,20 +242,10 @@ SFFMC следует **composite pattern**:
 
 ## 🧪 Quality gates
 
-Каждый коммит прогоняет 6-ступенчатую gate-цепочку. Скрипт `precommit` запускает те же гейты локально:
-
-| # | Gate | Что проверяет |
-|---|---|---|
-| 1 | 🚿 **Cleanroom** | Запрещённые идентификаторы, внешние URL, regex по workflow-терминам |
-| 2 | ⚡ **ReDoS audit** | `safe-regex` по каталогу redaction-rules |
-| 3 | 🔗 **Load-order audit** | AST-детекция конфликтов хуков |
-| 4 | 🧪 **Test suite** | 1946 тестов в 109 файлах |
-| 5 | 💚 **Health summary** | 13 диагностик monorepo |
-| 6 | 📝 **Typecheck** | `bun build --no-bundle` |
-
-```bash
-bun run precommit   # запускает гейты 1–6 локально перед push
-```
+`bun run precommit` прогоняет те же проверки перед каждым коммитом: typecheck,
+тесты по пакетам, load-order audit, public-content audit, ReDoS audit,
+cleanroom и health summary. Что ловит каждый шаг, описано в
+[CONTRIBUTING.md](./CONTRIBUTING.md).
 
 > `bun.lock` регенерируется на каждый bump версии, чтобы пины в workspace синхронизировались с манифестами.
 
@@ -270,20 +274,22 @@ bun run precommit   # запускает гейты 1–6 локально пе�
 
 См. [CONTRIBUTING.md](./CONTRIBUTING.md) для референса plugin SDK, hook-категорий и архитектурных решений.
 
-**Локальный dev-флоу** — клонируй репо, затем добавь `file://`-записи в свой `opencode.json`, указывающие на твою рабочую копию:
+**Локальный dev-флоу** — клонируй репо, прогони `bun install`, затем направь записи `plugins` на директории плагинов своей рабочей копии:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/sffmc/packages/safety",
-    "file:///path/to/sffmc/packages/memory",
-    "file:///path/to/sffmc/packages/runtime",
-    "file:///path/to/sffmc/packages/cognition"
+  "plugins": [
+    "/path/to/sffmc/packages/safety/src",
+    "/path/to/sffmc/packages/memory/src",
+    "/path/to/sffmc/packages/runtime/src",
+    "/path/to/sffmc/packages/cognition/src/max-mode/src",
+    "/path/to/sffmc/packages/cognition/src/compose/src",
+    "/path/to/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Твои правки hot-reload-ятся — не нужно переустанавливать.
+Перезапусти OpenCode, чтобы подхватить правки, — переустанавливать не нужно.
 
 ---
 

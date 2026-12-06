@@ -30,6 +30,8 @@ import {
   type ToolCall,
 } from "../../src/extra/checkpoint/buffer.ts"
 import { clearCronTimer, createDreamTool } from "../../src/extra/dream.ts"
+import { decodeToolResult } from "../_fake-v2-ctx.ts"
+import type { DreamResult } from "../../src/extra/dream-types.ts"
 
 // ---------------------------------------------------------------------------
 // mockFsOps: in-memory checkpoint flush round-trip
@@ -230,7 +232,7 @@ describe("testability: __setClock → time-travel through dream staleness", () =
     ).c
     expect(beforeCount).toBe(2)
 
-    const result = await tool.execute({ dry_run: false })
+    const result = decodeToolResult<DreamResult>(await tool.execute({ dry_run: false }))
     expect(result.ok).toBe(true)
     expect(result.archived).toBe(1) // exactly the stale row
 

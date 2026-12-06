@@ -28,6 +28,7 @@ import {
   type CompiledRule,
 } from "../src/rules/rules";
 import { evaluate } from "../src/rules/gate";
+import { DEFAULT_RULES_YAML } from "../src/rules/default-rules";
 import {
   commandWordPositions,
   anchoredTest,
@@ -299,7 +300,7 @@ describe("compileRules — ReDoS filter", () => {
     expect(result.rules[0].commandMatch?.phase).toBe("raw");
   });
 
-  test("ReDoS-unsafe pattern dropped, error reported", () => {
+  test("ReDoS-unsafe pattern retained as invalid, error reported", () => {
     // Catastrophic backtracking pattern: nested quantifier.
     // safe-regex (limit=25) flags (a+)+ and similar.
     const rules: Rules = {
@@ -316,8 +317,12 @@ describe("compileRules — ReDoS filter", () => {
     const result = compileRules(rules);
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatch(/ReDoS|unsafe/);
-    expect(result.rules).toHaveLength(1);
-    expect(result.rules[0].commandMatch?.source).toBe("rm -rf /");
+    // A restrictive rule must stay in the compiled set as an invalid marker:
+    // dropping it outright would let the unsafe tool call through.
+    expect(result.rules).toHaveLength(2);
+    expect(result.rules[0].invalid).toBeDefined();
+    expect(result.rules[0].commandMatch).toBeUndefined();
+    expect(result.rules[1].commandMatch?.source).toBe("rm -rf /");
   });
 
   test("rule without command_match compiles without regex", () => {
@@ -472,26 +477,28 @@ describe("evaluate() — fail-closed", () => {
     expect(result.action).toBe("allow");
   });
 
-  test("command field present but not a string → skip normalization", () => {
-    // If args.command is a number, the gate does NOT normalize. The
-    // command_match rule is skipped (not a string). Result: no match
-    // → allow. This is the safest behavior; failing closed on
-    // unexpected types would be a regression for callers passing
-    // shape-only args.
+  test("a non-string command under a restrictive rule → deny (cannot inspect)", () => {
+    // A number command cannot be matched against command_match. For a
+    // restrictive rule that is insufficient context, so the gate fails closed.
     const rules: Rules = {
       version: 1,
       rules: [
         { match: { tool: "bash", command_match: "rm -rf /" }, action: "deny" },
       ],
     };
-    // SAFETY: test fixture intentionally passes a non-string `command` to exercise the unexpected-type branch; `as string` is the documented escape hatch for the test invariant
+    // SAFETY: test fixture intentionally passes a non-string `command` to exercise the malformed-input branch; `as string` is the documented escape hatch for the test invariant
     const result = evaluate(
       rules,
       "bash",
       { command: 42 as string },
       PROJECT_ROOT,
     );
-    expect(result.action).toBe("allow");
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/cannot inspect command|failing closed/);
+    // The same malformed shape is not globally rejected for an unrelated tool.
+    expect(evaluate(rules, "read", { command: 42 as string }, PROJECT_ROOT).action).toBe(
+      "allow",
+    );
   });
 });
 
@@ -619,29 +626,33 @@ describe("evaluate() — path_outside edge cases", () => {
     ).toBe("allow");
   });
 
-  test("non-string path entry in array — ignored, not crash", () => {
-    // SAFETY: test fixture intentionally passes a non-string path entry to exercise the unexpected-type branch; `as string` is the documented escape hatch for the test invariant
+  test("non-string path entry in array under restrictive rule → deny (malformed)", () => {
+    // SAFETY: test fixture intentionally passes a non-string path entry to exercise the malformed-input branch; `as string` is the documented escape hatch for the test invariant
+    const result = evaluate(
+      rules,
+      "write",
+      { paths: [42 as string, "/project/a.ts"] },
+      "/project",
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/malformed path|failing closed/);
+    // Unrestricted tools accept the same malformed shape.
     expect(
-      evaluate(
-        rules,
-        "write",
-        { paths: [42 as string, "/project/a.ts"] },
-        "/project",
-      ).action,
+      evaluate(rules, "custom_tool", { paths: [42 as string] }, "/project").action,
     ).toBe("allow");
   });
 
-  test("path key not in path_keys list — ignored", () => {
-    // `randomKey` is not extracted, so no path is checked; the rule
-    // does not fire → allow.
-    expect(
-      evaluate(
-        rules,
-        "write",
-        { randomKey: "/etc/passwd" },
-        "/project",
-      ).action,
-    ).toBe("allow");
+  test("unknown-only path keys under a restrictive path rule → deny (cannot inspect)", () => {
+    // `randomKey` is never extracted, so a required-path rule has no path
+    // to inspect and fails closed.
+    const result = evaluate(
+      rules,
+      "write",
+      { randomKey: "/etc/passwd" },
+      "/project",
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/cannot inspect path|failing closed/);
   });
 
   test("path_outside rule with `from` and `to` keys — both must be inside", () => {
@@ -757,10 +768,9 @@ rules:
     expect(loaded.rules[0].match.tool).toBe("read");
   });
 
-  test("loadRules sets panic mode and returns empty on bad file", () => {
+  test("loadRules throws and sets panic mode on bad file", () => {
     writeFileSync(TEST_PATH, "invalid: [");
-    const loaded = loadRules(TEST_PATH);
-    expect(loaded.rules).toEqual([]);
+    expect(() => loadRules(TEST_PATH)).toThrow();
     expect(isPanicMode()).toBe(true);
     resetPanicMode();
   });
@@ -917,5 +927,181 @@ describe("Normalization integration — false-allow resistance", () => {
     expect(
       evaluate(compiled, "bash", { command: "ls -la /tmp" }, PROJECT_ROOT).action,
     ).toBe("allow");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `shell` is the native v2 alias of `bash`. Production evaluate(): same rules,
+// same raw/normalized command inspection, symmetric rule matching, fail-closed
+// input handling. The original tool name is never mutated.
+// ---------------------------------------------------------------------------
+
+describe("shell alias — canonical tool identity", () => {
+  const ESC = String.fromCharCode(27);
+  const defaults = compileRules(parseRules(DEFAULT_RULES_YAML)).rules;
+
+  const aliasCases = [
+    ["bash", "eval echo hi", "deny"],
+    ["shell", "eval echo hi", "deny"],
+    ["bash", "echo hi", "allow"],
+    ["shell", "echo hi", "allow"],
+  ] as const;
+  for (const [tool, command, action] of aliasCases) {
+    test(`${tool} ${command} → ${action}`, () => {
+      expect(evaluate(defaults, tool, { command }, PROJECT_ROOT).action).toBe(
+        action,
+      );
+    });
+  }
+
+  test("raw phase applies to shell and reports the raw reason", () => {
+    const result = evaluate(
+      defaults,
+      "shell",
+      { command: `printf "${ESC}[31mrm -rf /${ESC}[0m"` },
+      PROJECT_ROOT,
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/raw phase/);
+  });
+
+  const normalizedCases = [
+    ["fullwidth", "ｒｍ -rf /"],
+    ["ansi", `${ESC}[31mrm -rf /${ESC}[0m`],
+    ["continuation", "rm \\\n-rf \\\n/"],
+  ] as const;
+  for (const [label, command] of normalizedCases) {
+    test(`normalized ${label} obfuscation is caught for shell without mutating input`, () => {
+      const args = { command };
+      expect(evaluate(defaults, "shell", args, PROJECT_ROOT).action).toBe("deny");
+      expect(args.command).toBe(command);
+    });
+  }
+
+  test("explicit tool:shell deny/ask rules apply to bash and shell", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        {
+          match: { tool: "shell", command_match: "^blocked\\b" },
+          action: "deny",
+        },
+        {
+          match: { tool: "shell", command_match: "^confirm\\b" },
+          action: "ask",
+        },
+      ],
+    };
+    for (const tool of ["bash", "shell"]) {
+      expect(
+        evaluate(rules, tool, { command: "blocked now" }, PROJECT_ROOT).action,
+      ).toBe("deny");
+      expect(
+        evaluate(rules, tool, { command: "confirm now" }, PROJECT_ROOT).action,
+      ).toBe("ask");
+    }
+  });
+
+  test("tool-only shell rule matches both names, other tools untouched", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [{ match: { tool: "shell" }, action: "ask" }],
+    };
+    expect(evaluate(rules, "bash", {}, PROJECT_ROOT).action).toBe("ask");
+    expect(evaluate(rules, "shell", {}, PROJECT_ROOT).action).toBe("ask");
+    expect(evaluate(rules, "read", {}, PROJECT_ROOT).action).toBe("allow");
+  });
+
+  test("malformed shell command fails closed for restrictive rules", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "shell", command_match: "^rm\\b" }, action: "deny" },
+      ],
+    };
+    const inputs = [{}, { command: null }, { command: 42 }, { command: {} }];
+    for (const input of inputs) {
+      const result = evaluate(rules, "shell", input as never, PROJECT_ROOT);
+      expect(result.action).toBe("deny");
+      expect(result.reason).toMatch(/failing closed/);
+    }
+  });
+
+  test("an allow predicate is not confirmed from a malformed command", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "shell", command_match: "^safe" }, action: "allow" },
+        { match: { tool: "shell" }, action: "deny" },
+      ],
+    };
+    // If the malformed command wrongly satisfied the allow predicate, the
+    // trailing tool-only deny would never be reached.
+    expect(
+      evaluate(rules, "shell", { command: 42 } as never, PROJECT_ROOT).action,
+    ).toBe("deny");
+  });
+
+  test("an allow for one alias name does not shadow a restrictive rule for the other", () => {
+    for (const [allowTool, denyTool] of [
+      ["bash", "shell"],
+      ["shell", "bash"],
+    ] as const) {
+      const rules: Rules = {
+        version: 1,
+        rules: [
+          { match: { tool: allowTool }, action: "allow" },
+          {
+            match: { tool: denyTool, command_match: "^eval\\s+" },
+            action: "deny",
+          },
+        ],
+      };
+      expect(
+        evaluate(rules, allowTool, { command: "eval echo hi" }, PROJECT_ROOT)
+          .action,
+      ).toBe("allow");
+      expect(
+        evaluate(rules, denyTool, { command: "eval echo hi" }, PROJECT_ROOT)
+          .action,
+      ).toBe("deny");
+    }
+  });
+
+  test("command-bearing allow keeps the legacy bash baseline, not native shell", () => {
+    const commandAllow = (tool: string): Rules => ({
+      version: 1,
+      rules: [
+        { match: { tool, command_match: "^eval" }, action: "allow" },
+        { match: { tool }, action: "deny" },
+      ],
+    });
+    // A shell command-bearing allow stays unconfirmed exactly as in BASE, so
+    // the tool-only deny still wins.
+    expect(
+      evaluate(commandAllow("shell"), "shell", { command: "eval echo hi" }, PROJECT_ROOT)
+        .action,
+    ).toBe("deny");
+    // Legacy bash command allow keeps its confirmed allow precedence.
+    expect(
+      evaluate(commandAllow("bash"), "bash", { command: "eval echo hi" }, PROJECT_ROOT)
+        .action,
+    ).toBe("allow");
+  });
+
+  test("path rules keep bash optional-workdir semantics for shell", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "bash", path_outside: PROJECT_ROOT }, action: "deny" },
+      ],
+    };
+    expect(evaluate(rules, "shell", {}, PROJECT_ROOT).action).toBe("allow");
+    expect(
+      evaluate(rules, "shell", { workdir: "/etc" }, PROJECT_ROOT).action,
+    ).toBe("deny");
+    expect(
+      evaluate(rules, "shell", { workdir: 123 } as never, PROJECT_ROOT).action,
+    ).toBe("deny");
   });
 });

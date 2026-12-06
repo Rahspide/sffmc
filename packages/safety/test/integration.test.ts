@@ -491,8 +491,13 @@ describe("E. API contract", () => {
     expect(["allow", "deny", "ask"]).toContain(result.action);
   });
 
-  test("undefined args does not crash", () => {
+  test("undefined args under a restrictive command rule → deny (cannot inspect)", () => {
     const result = evaluate(COMPILED, "bash", undefined, PROJECT_ROOT);
-    expect(result.action).toBe("allow");
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/cannot inspect command|failing closed/);
+    // The same undefined args are harmless for an unrelated tool.
+    expect(evaluate(COMPILED, "custom_tool", undefined, PROJECT_ROOT).action).toBe(
+      "allow",
+    );
   });
 });

@@ -28,15 +28,7 @@ const MOCK_LLM_TOKENS = { input: 150, output: 50 } // total = 200
 
 const mockCtx: PluginContext = {
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: MOCK_LLM_TOKENS },
-        content: [{ type: "text", text: "ok" }],
-        finalText: "ok",
-      }),
-    },
-  },
+  generate: async () => ({ text: "ok", tokens: MOCK_LLM_TOKENS }),
 }
 
 const p = new WorkflowPersistence({ dataDir: tmpDir })

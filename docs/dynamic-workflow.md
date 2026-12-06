@@ -287,25 +287,49 @@ Workflow automatically recovers after a process crash:
 
 ## MCP integration
 
-Workflow does NOT have direct access to MCP servers. Instead,
-use `agent()` with `tools` specified:
+A workflow script can call MCP tools directly, with no LLM round-trip:
 
 ```ts
-// Search via your LLM-backed search tool (works inside agent)
-const hits = await agent("search: Rust web frameworks", {
-  tools: ["bash"],  // agent can call bash, and bash - curl to your search endpoint
-})
-
-// Or directly via external tool if registered
-const page = await agent("fetch: " + url, {
-  tools: ["webfetch"],
-})
+const hits = await mcp.call("github__search_issues", { q: "is:open" })
+const tools = await mcp.list()   // ["github__search_issues", ...]
 ```
 
-Direct MCP bindings via `mcp.list()` and `mcp.call(name, args)` are
-available since v0.14.0; `mcp.bind(name)` and `mcp.bindAll()` (typed
-handles for each registered tool) are available since v0.15.4. See
-`packages/runtime/src/mcp.ts`.
+The runtime owns the MCP connection. Servers are declared in
+`~/.config/SFFMC/workflow.yaml` under `mcp:`:
+
+```yaml
+mcp:
+  - name: github                       # namespace prefix
+    transport:
+      type: http
+      url: https://mcp.example.com/mcp
+      headers:
+        authorization: "Bearer …"
+    timeoutMs: 30000
+  - name: local-fs
+    transport:
+      type: stdio
+      command: ["bunx", "@modelcontextprotocol/server-filesystem", "/data"]
+```
+
+- **Namespacing.** A tool is addressed as `<server>__<tool>`. Two servers may
+  expose the same tool name; the qualified name picks one, and a bare name
+  resolves only when exactly one server has it (otherwise the call fails with
+  the list of candidates).
+- **Discovery priority.** `workflow.yaml` is authoritative: it is the only
+  source that carries a transport. `ctx.mcp.list()` reports names and statuses
+  only, so it is used to skip a server the host has disabled, never to define
+  one. A server absent from the host list still works.
+- **Lifecycle.** Connections are lazy (nothing is spawned until the first
+  call), reconnects back off 200 ms → 5 s, every call has a timeout, and all
+  connections close on plugin teardown.
+- **Guards.** The per-run call budget and the recursion guard apply exactly as
+  before; every attempt (success, failure, rejection) is recorded on the run's
+  MCP bridge.
+
+`agent({ tools: "INHERIT" })` resolves against host tools plus the runtime's
+own server tools. See `packages/runtime/src/mcp-client.ts` and
+`mcp-registry.ts`.
 
 ## Sandbox isolation
 

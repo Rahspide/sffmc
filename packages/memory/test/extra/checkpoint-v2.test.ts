@@ -34,6 +34,7 @@ import {
   ToolCallV2BodyLineSchema,
   type CheckpointHeaderRaw,
 } from "../../src/extra/checkpoint/types.ts";
+import type { JsonValue } from "../_fake-v2-ctx.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -41,6 +42,28 @@ import {
 
 function tmpCheckpointDir(): string {
   return mkdtempSync(join(tmpdir(), "sffmc-cpv2-"));
+}
+
+/** Capture one native execute.after event for the checkpoint buffer. */
+function afterFor(cp: ReturnType<typeof createCheckpointTool>) {
+  return async (
+    ctx: { tool: string; sessionID: string; callID: string },
+    result: { output: JsonValue; metadata?: { args?: JsonValue } },
+  ): Promise<void> => {
+    const hook = cp.hooks["execute.after"];
+    if (!hook) throw new Error("expected execute.after hook");
+    await hook({
+      tool: ctx.tool,
+      sessionID: ctx.sessionID,
+      id: ctx.callID,
+      input: result.metadata?.args ?? {},
+      status: "completed",
+      result: {
+        content: v.is(v.string(), result.output) ? result.output : JSON.stringify(result.output),
+        metadata: result.metadata ?? {},
+      },
+    });
+  };
 }
 
 /** Build a v1-format checkpoint file (header version 1, body lines without
@@ -246,7 +269,7 @@ describe("checkpoint v2", () => {
       ];
 
       for (const c of calls) {
-        await cp.hooks["tool.execute.after"]!(
+        await afterFor(cp)(
           { tool: c.tool, sessionID, callID: c.callID },
           { output: c.result, metadata: { args: c.args } },
         );
@@ -272,6 +295,11 @@ describe("checkpoint v2", () => {
       expect(read[0].tool).toBe("bash");
       expect(read[0].args).toEqual({ command: "pwd" });
       expect(read[0].callID).toBe("wc-1");
+      expect(read[0].result).toEqual({
+        status: "completed",
+        content: "/tmp",
+        metadata: { args: { command: "pwd" } },
+      });
       expect(read[1].tool).toBe("read");
       expect(read[1].callID).toBe("wc-2");
       expect(read[2].tool).toBe("edit");
@@ -302,7 +330,7 @@ describe("checkpoint v2", () => {
       const cp = createCheckpointTool({ enabled: true });
 
       for (let i = 0; i < N; i++) {
-        await cp.hooks["tool.execute.after"]!(
+        await afterFor(cp)(
           {
             tool: "bash",
             sessionID,
@@ -345,7 +373,7 @@ describe("checkpoint v2", () => {
       const cp = createCheckpointTool({ enabled: true });
 
       for (let i = 0; i < 4; i++) {
-        await cp.hooks["tool.execute.after"]!(
+        await afterFor(cp)(
           {
             tool: "bash",
             sessionID,
@@ -514,7 +542,7 @@ describe("checkpoint v2", () => {
       const cp = createCheckpointTool({ enabled: true });
 
       for (let i = 0; i < 3; i++) {
-        await cp.hooks["tool.execute.after"]!(
+        await afterFor(cp)(
           {
             tool: "bash",
             sessionID,
@@ -562,7 +590,7 @@ describe("checkpoint v2", () => {
       const cp = createCheckpointTool({ enabled: true });
 
       for (let i = 0; i < N; i++) {
-        await cp.hooks["tool.execute.after"]!(
+        await afterFor(cp)(
           {
             tool: "bash",
             sessionID,

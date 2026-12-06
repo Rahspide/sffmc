@@ -1,6 +1,6 @@
 {
   "name": "sffmc",
-  "version": "0.16.5",
+  "version": "0.17.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -41,10 +41,15 @@
     "publish:dry-run": "scripts/release.sh --dry-run",
     "publish:packages": "for p in packages/*/package.json; do d=$(dirname \"$p\"); (cd \"$d\" && bun publish --dry-run) || exit 1; done",
     "publish:actual": "scripts/release.sh --actual",
-    "prepare": "husky"
+    "prepare": "husky",
+    "lint": "oxlint --config oxlint.config.ts",
+    "test:lint": "node --test tools/oxlint/anti-slop/rules/*.test.ts tools/oxlint/anti-slop/effect/rules/*.test.ts"
   },
   "devDependencies": {
+    "@opencode/plugin": "2.4.5",
+    "@oxlint/plugins": "1.96.0",
     "husky": "^9.1.7",
+    "oxlint": "1.96.0",
     "safe-regex": "^2.1.1"
   },
   "engines": {

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/extra — see ../../LICENSE
 //
-// Houses three opt-in sub-features: checkpoint, judge, dream.
-// Each can be composed individually by @sffmc/memory MSP, or all
-// three can be loaded together via this package's default export
-// (standalone usage).
+// Houses the three opt-in sub-features: checkpoint, judge, dream.
 //
-//  release (v0.9.0): factory pattern replaced with named server
-// exports so the memory MSP can compose them via runtime hook().
+// v2 migration: there is no standalone server or merged hook map here. The
+// root @sffmc/memory plugin calls `loadExtraConfig` once and then registers
+// the features as internal functions; it owns the single `context` and
+// `execute.after` callbacks so ordering is deterministic inside one plugin.
 
-import { loadConfig, mergeHooks, type PluginContext, createLogger, type PluginServer } from "@sffmc/utilities";
+import { loadConfig, createLogger } from "@sffmc/utilities";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import * as v from "valibot";
 import { createCheckpointTool } from "./checkpoint";
 import { createJudgeTool, DEFAULT_RUBRIC } from "./judge";
 import { createDreamTool } from "./dream";
+import type { MemoryContext } from "./checkpoint/types.ts";
 
 const log = createLogger("extra");
 
@@ -71,7 +72,7 @@ const defaultConfig: ExtraConfig = {
   judge_model: "",
   judge_rubric: DEFAULT_RUBRIC,
   judge_auto: false,
-  checkpoint_dir: "", // resolved at server time if empty
+  checkpoint_dir: "", // resolved at registration time if empty
   // Defaults match the prior hardcoded values — behavior unchanged.
   checkpoint_max_file_size: 10 * 1024 * 1024, // max checkpoint file size: 10 MiB
   checkpoint_max_restored_messages: 50,        // max restored messages
@@ -96,27 +97,85 @@ const DEFAULT_CHECKPOINT_DIR = join(
   "checkpoints",
 );
 
+/** Load the extra-feature config and apply safe plugin-option overrides.
+ *
+ *  Fresh per plugin instance: there is no module-level config cache, so two
+ *  instances with different `ctx.options` cannot leak knobs into each other.
+ *  Only explicitly listed keys are accepted, decoded with valibot. */
+export async function loadExtraConfig(ctx: MemoryContext): Promise<ExtraConfig> {
+  const options = ctx.options;
+  const parsedConfigHome = v.safeParse(v.string(), options.configHome);
+  const config = await loadConfig<ExtraConfig>(
+    "extra",
+    defaultConfig,
+    parsedConfigHome.success ? { configHome: parsedConfigHome.output } : undefined,
+  );
+
+  return { ...config, ...applyExtraOverrides(options) };
+}
+
+const EXTRA_BOOLEAN_KEYS = [
+  "checkpoint",
+  "judge",
+  "dream",
+  "judge_auto",
+] as const satisfies ReadonlyArray<keyof ExtraConfig>;
+const EXTRA_STRING_KEYS = [
+  "judge_model",
+  "judge_rubric",
+  "checkpoint_dir",
+  "dream_archive_path",
+] as const satisfies ReadonlyArray<keyof ExtraConfig>;
+const EXTRA_NUMBER_KEYS = [
+  "dream_threshold",
+  "dream_interval_hours",
+  "checkpoint_max_file_size",
+  "checkpoint_max_restored_messages",
+  "checkpoint_flush_threshold",
+  "checkpoint_flush_interval_ms",
+  "checkpoint_max_buffered_sessions",
+  "dream_dedup_threshold",
+  "dream_cluster_threshold",
+  "dream_max_entries",
+  "dream_snippet_length",
+  "dream_llm_snippet_length",
+  "judge_max_candidates",
+] as const satisfies ReadonlyArray<keyof ExtraConfig>;
+
+function applyExtraOverrides(
+  options: MemoryContext["options"],
+): Partial<ExtraConfig> {
+  const overrides: Partial<ExtraConfig> = {};
+
+  for (const key of EXTRA_BOOLEAN_KEYS) {
+    const parsed = v.safeParse(v.boolean(), options[key]);
+    if (parsed.success) overrides[key] = parsed.output;
+  }
+  for (const key of EXTRA_STRING_KEYS) {
+    const parsed = v.safeParse(v.string(), options[key]);
+    if (parsed.success) overrides[key] = parsed.output;
+  }
+  for (const key of EXTRA_NUMBER_KEYS) {
+    const parsed = v.safeParse(v.number(), options[key]);
+    if (parsed.success) overrides[key] = parsed.output;
+  }
+
+  return overrides;
+}
+
 // ---------------------------------------------------------------------------
-// Named servers (for composition by @sffmc/memory MSP)
+// Internal registrations (owned by @sffmc/memory's single v2 setup)
 // ---------------------------------------------------------------------------
 
-export const id = "@sffmc/extra";
-
-// Cache the config once so the three module servers don't each re-parse
-// the same file. They share the same ExtraConfig and call factories with
-// overlapping fields — a single read is enough.
-let _sharedConfig: ExtraConfig | undefined;
-
-export const checkpointServer = async (_ctx: PluginContext): Promise<PluginServer> => {
-  const config = await getConfig();
+export function registerCheckpoint(config: ExtraConfig) {
   const resolvedCheckpointDir = config.checkpoint_dir || DEFAULT_CHECKPOINT_DIR;
   log.info(
     `checkpoint: ${config.checkpoint ? "enabled" : "disabled"}`,
   );
-    // forward YAML-configurable limits to the checkpoint factory. Defaults
+  // Forward YAML-configurable limits to the checkpoint factory. Defaults
   // match the previous hardcoded values, so behavior is unchanged when no
   // YAML is present.
-  const cp = createCheckpointTool({
+  return createCheckpointTool({
     enabled: config.checkpoint,
     dir: resolvedCheckpointDir,
     maxFileSize: config.checkpoint_max_file_size,
@@ -125,39 +184,34 @@ export const checkpointServer = async (_ctx: PluginContext): Promise<PluginServe
     flushIntervalMs: config.checkpoint_flush_interval_ms,
     maxBufferedSessions: config.checkpoint_max_buffered_sessions,
   });
-  return { id: "extra-checkpoint", tool: { extra_checkpoint: cp.tool }, ...cp.hooks };
-};
+}
 
-export const judgeServer = async (ctx: PluginContext): Promise<PluginServer> => {
-  const config = await getConfig();
+export function registerJudge(ctx: MemoryContext, config: ExtraConfig) {
   log.info(
     `judge: ${config.judge ? "enabled" : "disabled"}`,
   );
-  const j = createJudgeTool({
+  return createJudgeTool({
     enabled: config.judge,
     model: config.judge_model,
     rubric: config.judge_rubric,
     judge_auto: config.judge_auto,
     ctx,
-        // The factory clamps to 2-20, so an out-of-range YAML will not crash.
+    // The factory clamps to 2-20, so an out-of-range YAML will not crash.
     maxCandidates: config.judge_max_candidates,
   });
-  return { id: "extra-judge", tool: { extra_judge: j.tool }, ...j.hooks };
-};
+}
 
-export const dreamServer = async (ctx: PluginContext): Promise<PluginServer> => {
-  const config = await getConfig();
+export function registerDream(ctx: MemoryContext, config: ExtraConfig) {
   log.info(
     `dream: ${config.dream ? "enabled" : "disabled"}`,
   );
-    // +  release migration (dream snippet length, dream LLM snippet length): forward YAML-configurable
-  // thresholds/caps/paths/sizes to the dream factory. Defaults match the
-  // previous hardcoded values, so behavior is unchanged when no YAML is
-  // present. The factory falls back to `DEFAULT_ARCHIVE_PATH` when
-  // `archivePath` is empty, and to the documented constants
-  // (`DREAM_SNIPPET_LENGTH` = 100, `DREAM_LLM_SNIPPET_LENGTH` = 200) when
-  // the snippet-length fields are omitted.
-  const d = createDreamTool({
+  // Forward YAML-configurable thresholds/caps/paths/sizes to the dream
+  // factory. Defaults match the previous hardcoded values, so behavior is
+  // unchanged when no YAML is present. The factory falls back to
+  // `DEFAULT_ARCHIVE_PATH` when `archivePath` is empty, and to the documented
+  // constants (`DREAM_SNIPPET_LENGTH` = 100, `DREAM_LLM_SNIPPET_LENGTH` = 200)
+  // when the snippet-length fields are omitted.
+  return createDreamTool({
     enabled: config.dream,
     threshold: config.dream_threshold,
     intervalHours: config.dream_interval_hours,
@@ -169,25 +223,4 @@ export const dreamServer = async (ctx: PluginContext): Promise<PluginServer> => 
     snippetLength: config.dream_snippet_length,
     llmSnippetLength: config.dream_llm_snippet_length,
   });
-  return { id: "extra-dream", tool: { extra_dream: d.tool }, ...d.hooks };
-};
-
-async function getConfig(): Promise<ExtraConfig> {
-  if (!_sharedConfig) _sharedConfig = await loadConfig<ExtraConfig>("extra", defaultConfig);
-  return _sharedConfig;
 }
-
-// ---------------------------------------------------------------------------
-// Merged server for standalone use (backward compat)
-// ---------------------------------------------------------------------------
-
-export const server = async (ctx: PluginContext): Promise<PluginServer> => {
-  const merged = mergeHooks([
-    await checkpointServer(ctx),
-    await judgeServer(ctx),
-    await dreamServer(ctx),
-  ]);
-  return { ...merged, id };
-};
-
-export default { id, server };

@@ -14,7 +14,6 @@
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
-[![Tests](https://img.shields.io/badge/tests-1946%20passing-22c55e?logo=vitest&logoColor=22c55e)](./CONTRIBUTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
 
@@ -27,15 +26,21 @@
 ## ⚡ TL;DR
 
 ```bash
-# 1. Install all five packages
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+# 0. Requires OpenCode 2.4.x, bun and jq
+# 1. Clone the repo
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 
-# 2. Add to ~/.config/opencode/opencode.json
+# 2. Create the config if you have none, then let the CLI add the plugins
+test -f ~/.config/opencode/opencode.json || { mkdir -p ~/.config/opencode && echo '{}' > ~/.config/opencode/opencode.json; }
+./bin/sffmc init --yes
+
 # 3. Restart OpenCode
 # 4. Verify
+./bin/sffmc doctor
 ```
 
-That's it. No fork, no patches, no rebuild.
+`init` writes the `plugins` key with six plugin **directories**: safety, memory, runtime, and cognition three times (it is three plugins with three ids). In a session, the `sffmc_health` tool runs 13 diagnostics. That's it. No fork, no patches, no rebuild. Full guide: [docs/install.md](./docs/install.md).
 
 ---
 
@@ -119,7 +124,7 @@ Generate N parallel candidates, pick the best with an LLM-as-judge. Higher quali
 | [`@sffmc/safety`](./packages/safety) | Watchdog, safety gates, auto-max | **Composite** plugin | ![npm](https://img.shields.io/npm/v/@sffmc/safety?color=f59e0b) |
 | [`@sffmc/utilities`](./packages/utilities) | Shared SDK — config, event-bus, hooks, paths | Library (no plugin slot) | ![npm](https://img.shields.io/npm/v/@sffmc/utilities?color=f59e0b) |
 
-> **Composite** plugins can read state from other SFFMC plugins but only write to their own slot. `utilities` is consumed by the other four and never appears in your `plugin` array.
+> **Composite** plugins can read state from other SFFMC plugins but only write to their own slot. `utilities` is consumed by the other four and never appears in your `plugins` array.
 
 ---
 
@@ -127,32 +132,48 @@ Generate N parallel candidates, pick the best with an LLM-as-judge. Higher quali
 
 Pick the install path that fits you best:
 
-### Option A — npm (simplest)
+### Option A — `sffmc init` (simplest)
+
+Clone the repo and let the CLI write the config:
 
 ```bash
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
+./bin/sffmc init --yes
 ```
 
-Then add the four plugins to `~/.config/opencode/opencode.json` (the order matters — composites first):
+`init` needs `jq` and an existing `~/.config/opencode/opencode.json`; create an
+empty one first (`echo '{}' > ...`) if you have never run OpenCode.
+
+OpenCode v2 reads the `plugins` key and every entry is a **directory** whose
+`index.ts` default-exports a plugin. `init` appends six of them — safety,
+memory, runtime, and cognition three times, because cognition ships three
+plugin ids:
 
 ```jsonc
 {
-  "plugin": [
-    "@sffmc/safety",    // composite: catches destructive ops
-    "@sffmc/memory",    // composite: loads past context
-    "@sffmc/runtime",   // standalone: workflow engine
-    "@sffmc/cognition"  // standalone: max-mode reasoning
+  "plugins": [
+    "/home/you/.sffmc/plugins/sffmc/packages/safety/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/memory/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/runtime/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/max-mode/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/compose/src",
+    "/home/you/.sffmc/plugins/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
+A file path (`.../src/index.ts`) is silently skipped by v2, and installing the
+npm packages by name does not work yet — the published tarballs still carry a
+`workspace:*` dependency. See [docs/install.md](./docs/install.md).
+
 Restart OpenCode. Verify the install:
 
-```
-/sffmc_health
+```bash
+./bin/sffmc doctor
 ```
 
-You should see 13 diagnostics run in the terminal. ✅
+In a session, the `sffmc_health` tool runs 13 diagnostics. ✅
 
 ### Option B — one-liner (clones repo + auto-configures)
 
@@ -164,14 +185,14 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch with `SFFMC_VERSION=v0.16.3`.
+The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch or tag with `SFFMC_VERSION` (tags up to `v0.16.5` are the v1-compatible line).
 
 ### Option C — from source
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
 cd ~/.sffmc/plugins/sffmc
-./install.sh
+./install.sh          # bun install + sffmc init
 ```
 
 > 📖 **Full install guide** (version pinning, troubleshooting, platform notes):
@@ -185,12 +206,12 @@ Every install ships a `sffmc` binary:
 
 | Command | What it does |
 |---|---|
-| `sffmc init` | Re-sync `opencode.json` with the 4 plugins |
-| `sffmc init --all` | Install all 5 packages (including `utilities` library) |
+| `sffmc init` | Re-sync `opencode.json` with all four plugin packages (six directory entries) |
+| `sffmc init --all` | Same set — every installable plugin package (`utilities` is a library) |
 | `sffmc init --yes` | Skip the confirmation prompt |
 | `sffmc update` | `git pull` + re-run `init` |
 | `sffmc doctor` | Run the 9-check diagnostic |
-| `sffmc uninstall` | Remove all SFFMC entries from `opencode.json` |
+| `sffmc uninstall` | Remove all SFFMC entries from `plugins` |
 
 > 💡 Run `sffmc doctor` after any OpenCode upgrade — it catches plugin loading order issues, missing dependencies, and config drift.
 
@@ -207,14 +228,7 @@ SFFMC follows a **composite pattern**:
   <img src="docs/assets/architecture.svg" alt="SFFMC plugin architecture" width="760" />
 </p>
 
-**Hook categories** (dispatched by `mergeHooks` from `@sffmc/utilities`):
-
-| Category | Semantics | Hook keys |
-|---|---|---|
-| `TRANSFORM` | Chain (first → last) | `experimental.chat.messages.transform`, `experimental.chat.system.transform`, `experimental.text.complete` |
-| `GATE` | First-truthy-wins | `tool.execute.before`, `tool.execute.after`, `permission.ask`, `command.execute.before` |
-| `SIDE_EFFECT` | All run, return discarded | `config`, `event`, `experimental.session.start`, `experimental.session.end` |
-| `tool` | Later-wins with warn | registered tool definitions |
+**Hook registration (OpenCode v2):** each plugin registers inside `Plugin.define({ id, setup(ctx) })` on the domain that owns the operation — `ctx.session.hook("context", …)`, `ctx.tool.hook("execute.before", …)`, `ctx.event.subscribe()`, `ctx.tool.transform(…)`. The host fans registrations out per plugin and disposes them on unload, so several plugins can hook the same operation without merging, ordering or overwriting each other's callbacks.
 
 > 📖 **Full SDK reference**: [CONTRIBUTING.md →](./CONTRIBUTING.md)
 
@@ -232,20 +246,10 @@ SFFMC follows a **composite pattern**:
 
 ## 🧪 Quality gates
 
-Every commit runs a 6-step gate chain. The `precommit` script runs the same gates locally:
-
-| # | Gate | What it checks |
-|---|---|---|
-| 1 | 🚿 **Cleanroom** | Banned identifiers, external URLs, workflow-term regex |
-| 2 | ⚡ **ReDoS audit** | `safe-regex` over the redaction-rules catalogue |
-| 3 | 🔗 **Load-order audit** | AST-based hook-conflict detection |
-| 4 | 🧪 **Test suite** | 1946 tests across 109 files |
-| 5 | 💚 **Health summary** | 13 monorepo diagnostics |
-| 6 | 📝 **Typecheck** | `bun build --no-bundle` |
-
-```bash
-bun run precommit   # runs gates 1–6 locally before push
-```
+`bun run precommit` runs the same checks before every commit: typecheck, the
+per-package test suite, the load-order audit, the public-content audit, the
+ReDoS audit, the cleanroom check, and the health summary. What each step
+catches is in [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 > `bun.lock` is regenerated on every version bump to keep workspace pins in sync with manifests.
 
@@ -274,20 +278,22 @@ bun run precommit   # runs gates 1–6 locally before push
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the plugin SDK reference, hook categories, and architectural decisions.
 
-**Local dev workflow** — clone the repo, then add `file://` entries to your `opencode.json` pointing at your working copy:
+**Local dev workflow** — clone the repo, run `bun install`, then point the `plugins` entries at your working copy's plugin directories:
 
 ```jsonc
 {
-  "plugin": [
-    "file:///path/to/sffmc/packages/safety",
-    "file:///path/to/sffmc/packages/memory",
-    "file:///path/to/sffmc/packages/runtime",
-    "file:///path/to/sffmc/packages/cognition"
+  "plugins": [
+    "/path/to/sffmc/packages/safety/src",
+    "/path/to/sffmc/packages/memory/src",
+    "/path/to/sffmc/packages/runtime/src",
+    "/path/to/sffmc/packages/cognition/src/max-mode/src",
+    "/path/to/sffmc/packages/cognition/src/compose/src",
+    "/path/to/sffmc/packages/cognition/src/health/src"
   ]
 }
 ```
 
-Your edits hot-reload — no need to re-run the installer.
+Restart OpenCode to pick up edits — no need to re-run the installer.
 
 ---
 

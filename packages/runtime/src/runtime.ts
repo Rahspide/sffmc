@@ -34,8 +34,9 @@ import type {
   WorkflowOutcomeStore,
 } from "./types.ts"
 import type { RuntimeServices } from "./runtime-services.ts"
+import type { HostMcpServer } from "./mcp-types.ts"
 import { SCRIPT_DEADLINE_MS, getMaxConcurrentAgents } from "./constants.ts"
-import { type RichPluginContext, createLogger } from "@sffmc/utilities"
+import { createLogger } from "@sffmc/utilities"
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -72,11 +73,58 @@ function resolveOutcomesCacheSize(): number {
 }
 
 // ---------------------------------------------------------------------------
-// Plugin context type (extends shared with WorkflowConfig constraint)
+// Plugin context — the runtime-facing port over the v2 plugin context
+//
+// The engine never touches the OpenCode SDK directly. `index.ts` adapts the
+// v2 `Plugin.Context` onto this port and tests construct it by hand. Every
+// field is optional, so a bare `{}` still yields the documented no-LLM and
+// fail-closed MCP fallbacks.
 // ---------------------------------------------------------------------------
 
-export type PluginContext = RichPluginContext & {
+/** Model reference accepted by the v2 `experimental.generate.text` call. */
+export interface GenerateModelRef {
+  readonly id: string
+  readonly providerID: string
+  readonly variant?: string
+}
+
+/** One stateless generation request: a single composed prompt. */
+export interface GenerateArgs {
+  readonly prompt: string
+  /** Parsed `provider/id` from `agent(..., { model })`; absent → host default. */
+  readonly model?: GenerateModelRef
+}
+
+/** Generation result. `experimental.generate.text` returns `{ text }` only;
+ *  `tokens` and `structured` stay optional so a host adapter that reports
+ *  them keeps the engine's token accounting and schema extraction intact. */
+export interface GenerateResult {
+  readonly text: string
+  readonly tokens?: { readonly input?: number; readonly output?: number }
+  readonly structured?: unknown
+}
+
+export type GenerateFn = (args: GenerateArgs) => Promise<GenerateResult>
+
+/** Host tool inventory — `ctx.tool.list()` narrowed to the tool names the
+ *  MCP bridge hands to the sandbox. */
+export type ToolListFn = () => Promise<readonly string[]>
+
+/** Host MCP server inventory — `ctx.mcp.list()` narrowed to name+status.
+ *  The v2 host reports no transport (no command, no url), so this is advisory
+ *  only: `workflow.yaml` decides what the runtime connects to. See
+ *  `mcp-discovery.ts`. */
+export type HostMcpListFn = () => Promise<readonly HostMcpServer[]>
+
+export interface PluginContext {
+  /** `ctx.options` narrowed to the workflow keys the engine reads — the
+   *  fallback behind `workflow.yaml` (see `RuntimeConfig.resolve()`). */
   config?: Partial<WorkflowConfig>
+  generate?: GenerateFn
+  toolList?: ToolListFn
+  /** v2 `ctx.mcp.list()` behind a port. Used solely to skip servers the host
+   *  reports as disabled; the runtime dials MCP servers itself. */
+  listHostMcp?: HostMcpListFn
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +218,9 @@ export class WorkflowRuntime {
     })
     this.mcpDispatcher = new McpDispatcher({
       getCtx: () => this.ctx,
+      // `workflow.yaml` → `mcp:` is the authoritative server list; the
+      // host port only contributes statuses (see mcp-discovery.ts).
+      getServers: () => this.runtimeConfig.getMcpServers(),
     })
     this.agentPrimitive = new AgentPrimitive({
       globalSem: this.globalSem,
@@ -489,6 +540,16 @@ export class WorkflowRuntime {
     this.persistence.close()
   }
 
+  /** Close every MCP connection opened by this runtime.
+   *
+   *  Separate from `close()` because closing a stdio server means signalling
+   *  and waiting for a child process — asynchronous work that the synchronous
+   *  `close()` cannot do. The plugin's teardown awaits this first, then calls
+   *  `close()`. Idempotent. */
+  async closeMcp(): Promise<void> {
+    await this.services.mcpDispatcher.close()
+  }
+
   /** Recover orphaned workflows on startup.
    *  Any run left in 'running' status after a process restart is orphaned.
    *  Lock recovery is N/A — the `Concurrency` instance's lockMap is
@@ -587,7 +648,7 @@ export class WorkflowRuntime {
   }
 
   /** v0.16.0 refactor (Phase 2): delegates to `RuntimeConfig.resolve()`.
-   *  The full precedence chain (cache > ctx.config > defaults) + extended
+   *  The full precedence chain (cache > options-derived config > defaults) + extended
    *  config (maxDepth, maxLifecycleAgents) lives in
    *  `src/runtime-config.ts`. Kept as a runtime method (not inlined at
    *  the two call sites in `start()` / `resume()`) so the call sites

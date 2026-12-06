@@ -59,7 +59,7 @@ async function resolveEngine(): Promise<void> {
 
 /** Minimal adapter surface consumed by upsert/remove/search/all/topByImportance.
  *  Bun's Database matches natively; node:sqlite (DatabaseSync) is shimmed below. */
-type MemoryAdapter = Pick<BunDatabase, "exec" | "query" | "run">;
+type MemoryAdapter = Pick<BunDatabase, "exec" | "query" | "run" | "close">;
 
 function createAdapter(rawDb: BunDatabase | DatabaseSync, isBun: boolean): MemoryAdapter {
   if (isBun) return rawDb; // pass-through — bun:sqlite API matches our usage
@@ -78,6 +78,7 @@ function createAdapter(rawDb: BunDatabase | DatabaseSync, isBun: boolean): Memor
         stmt.run();
       }
     },
+    close: () => nodeDb.close(),
   };
 }
 

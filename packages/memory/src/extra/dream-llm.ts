@@ -2,36 +2,29 @@
 // @sffmc/extra — Dream LLM helpers
 // Cluster-naming and cluster-summarization LLM calls + prompt builders
 // extracted from dream.ts (M-3 Wave 1). Pure data builders (`buildXxxPrompt`)
-// co-located with the call wrappers that hit `ctx.client.session.message`.
+// co-located with the call wrappers that hit `ctx.experimental.generate.text`.
+//
+// v2: the stateless generate endpoint replaces `client.session.message`. The
+// API exposes no temperature field, so the previous 0.2/0.3 settings are
+// dropped knowingly.
 
-import { NoLLMClientError, type RichPluginContext } from "@sffmc/utilities";
-import * as v from "valibot";
 import { DREAM_LLM_SNIPPET_LENGTH, DREAM_SNIPPET_LENGTH, type MemoryRow } from "./dream-types.ts";
+import { concatenateSummary } from "./dream-db.ts";
+import { generateText } from "./llm.ts";
+import type { MemoryContext } from "./checkpoint/types.ts";
 
 /** LLM-based cluster naming: generates a 3-5 word topic phrase for a cluster.
  *   LOW migration: the per-entry preview length is now
  *  configurable via `snippetLength` (defaults to `DREAM_SNIPPET_LENGTH` = 100). */
 export async function nameClusterViaLLM(
   cluster: MemoryRow[],
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
   model: string,
   snippetLength: number = DREAM_SNIPPET_LENGTH,
 ): Promise<string> {
-  const session = ctx.client?.session;
-  if (!session?.message) {
-    throw new NoLLMClientError();
-  }
   const { system, user } = buildNameClusterPrompt(cluster, snippetLength);
-  const response = await session.message({
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
-    model,
-    temperature: 0.2,
-  });
-  const text = extractResponseText(response);
-  return text || "untitled cluster";
+  const text = await generateText(ctx, system, user, model);
+  return text.trim() || "untitled cluster";
 }
 
 /** Build the {system, user} prompt pair for cluster-naming. Pure data
@@ -62,25 +55,13 @@ function buildNameClusterPrompt(
  *  `llmSnippetLength` (defaults to `DREAM_LLM_SNIPPET_LENGTH` = 200). */
 export async function summarizeViaLLM(
   cluster: MemoryRow[],
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
   model: string,
   llmSnippetLength: number = DREAM_LLM_SNIPPET_LENGTH,
 ): Promise<string> {
-  const session = ctx.client?.session;
-  if (!session?.message) {
-    throw new NoLLMClientError();
-  }
   const { system, user } = buildSummarizeClusterPrompt(cluster, llmSnippetLength);
-  const response = await session.message({
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
-    model,
-    temperature: 0.3,
-  });
-  const text = extractResponseText(response);
-  return text || concatenateSummary(cluster);
+  const text = await generateText(ctx, system, user, model);
+  return text.trim() || concatenateSummary(cluster);
 }
 
 /** Build the {system, user} prompt pair for cluster-summarization. Pure
@@ -104,33 +85,6 @@ function buildSummarizeClusterPrompt(
   };
 }
 
-/** Extract the plain-text content from an LLM session.message() response.
- *  Filters out non-text parts (e.g. tool_use blocks), joins the text parts
- *  with newlines, and trims the result. Shared between nameClusterViaLLM
- *  and summarizeViaLLM; kept private since the LLM response shape is
- *  internal to the session contract.
- *
- *  Pinned by: dream.test.ts "extractResponseText fallback" describe block
- *  (empty content → falls back to "untitled cluster" for naming,
- *  concatenateSummary for summarizing). */
-function extractResponseText(response: {
-  content: Array<{ type: string; text?: unknown }>;
-}): string {
-  return response.content
-    .filter(
-      (p): p is { type: "text"; text: string } =>
-        p.type === "text" && v.is(v.string(), p.text),
-    )
-    .map((p) => p.text)
-    .join("\n")
-    .trim();
-}
-
-// `concatenateSummary` is imported lazily to keep this module's
-// dependency on dream-db.ts one-way (dream-llm doesn't otherwise need
-// filesystem helpers). The fallback path matches the original behavior.
-import { concatenateSummary } from "./dream-db.ts";
-
 // ---------------------------------------------------------------------------
 // Try-helpers (the orchestrator's per-cluster entry point).
 // dream-clustering.ts uses these — kept here so all LLM I/O is colocated.
@@ -142,7 +96,7 @@ import { concatenateSummary } from "./dream-db.ts";
  *  failure does not abort the cluster processing). */
 export async function tryLLMClusterNaming(
   cluster: MemoryRow[],
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
   summaryModel: string | undefined,
   snippetLength: number,
   errors: string[],
@@ -165,7 +119,7 @@ export async function tryLLMClusterNaming(
  *  never throws. */
 export async function tryLLMClusterSummary(
   cluster: MemoryRow[],
-  ctx: RichPluginContext,
+  ctx: MemoryContext,
   summaryModel: string | undefined,
   llmSnippetLength: number,
   snippetLength: number,

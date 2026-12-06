@@ -1,14 +1,19 @@
 {
   "name": "@sffmc/runtime",
-  "version": "0.16.5",
+  "version": "0.17.0",
   "category": "mimo-port",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "build": "tsc --noEmit",
     "typecheck": "bun build --target=bun --no-bundle src/index.ts"
   },
   "dependencies": {
+    "@opencode/plugin": "2.4.5",
     "@sffmc/utilities": "workspace:*",
     "quickjs-emscripten": "0.32.0",
     "valibot": "^1.4.2",

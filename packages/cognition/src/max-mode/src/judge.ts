@@ -1,8 +1,23 @@
 import type { Candidate } from "./candidates";
-import { createLogger, type RichPluginContext } from "@sffmc/utilities";
+import { createLogger } from "@sffmc/utilities";
 import * as v from "valibot";
+import { parseModelRef, type TextInput } from "./model-ref.ts";
 
 const log = createLogger("max-mode:judge");
+
+/** System instruction the v1 judge call sent as its own message. v2
+ *  `experimental.generate.text` takes one prompt, so it is prepended. */
+const JUDGE_SYSTEM = "You are a judge. Output only the requested JSON object.";
+
+/** The slice of the v2 plugin context the judge needs. Structural so tests can
+ *  pass a minimal object; `{}` still falls back to the heuristic verdict. */
+export interface JudgeContext {
+  readonly experimental?: {
+    readonly generate?: {
+      text: (input: TextInput) => Promise<{ text: string }>;
+    };
+  };
+}
 
 export interface Verdict {
   winner: number;
@@ -100,7 +115,7 @@ function fallbackVerdict(candidates: Candidate[], fallbackConfidence: number = 0
 export async function judgeCandidates(
   candidates: Candidate[],
   judgeModel: string,
-  ctx: RichPluginContext,
+  ctx: JudgeContext,
   // max-mode chokidar migration —  release migration. Optional 4th arg so existing callers
   // (3-arg signature used in agentic/test/max-mode.test.ts) keep working
   // without modification. Default 8000 matches the prior literal.
@@ -110,33 +125,19 @@ export async function judgeCandidates(
   // MaxModeConfig.fallbackConfidence in ~/.config/SFFMC/max-mode.yaml.
   fallbackConfidence: number = 0.3,
 ): Promise<Verdict> {
-  const session = ctx.client?.session;
-  if (!session?.message) {
+  const generate = ctx.experimental?.generate?.text;
+  if (!generate) {
     return fallbackVerdict(candidates, fallbackConfidence);
   }
 
-  const prompt = buildJudgePrompt(candidates, judgeDraftMaxChars);
+  const model = parseModelRef(judgeModel);
 
   try {
-    const response = await session.message({
-      messages: [
-        {
-          role: "system",
-          content: "You are a judge. Output only the requested JSON object.",
-        },
-        {
-          role: "user",
-          content: prompt,
-        },
-      ],
-      model: judgeModel,
-      temperature: 0.1,
-    });
-
-    const text = response.content
-      .filter((p): p is { type: "text"; text: string } => p.type === "text" && v.is(v.string(), p.text))
-      .map((p) => p.text)
-      .join("\n");
+    const input: TextInput = {
+      prompt: `${JUDGE_SYSTEM}\n\n${buildJudgePrompt(candidates, judgeDraftMaxChars)}`,
+    };
+    if (model) input.model = model;
+    const { text } = await generate(input);
 
     const verdict = parseVerdict(text, candidates.length);
     return verdict ?? fallbackVerdict(candidates, fallbackConfidence);

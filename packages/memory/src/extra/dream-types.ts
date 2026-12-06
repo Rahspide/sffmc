@@ -8,13 +8,14 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
   DEFAULT_MEMORY_DB_PATH,
-  HOOK_TOOL_EXECUTE_AFTER,
   SECONDS_PER_DAY,
-  type RichPluginContext,
 } from "@sffmc/utilities";
-import type { JSONValue } from "./checkpoint/types.ts";
+import type {
+  MemoryContext,
+  ToolAfterEvent,
+} from "./checkpoint/types.ts";
 
-export type { RichPluginContext };
+export type { MemoryContext };
 
 /** Jaccard similarity above which two memory entries are considered duplicates.
  *  Tuned for prose-style entries — 0.9 keeps near-verbatim repeats while
@@ -107,7 +108,7 @@ export interface DreamConfig {
   /** DB path override (for testing). Defaults to ~/.local/share/sffmc/memory/index.sqlite */
   storagePath?: string;
   /** Plugin context for LLM-based summarization. When absent, falls back to concatenation. */
-  ctx?: RichPluginContext;
+  ctx?: MemoryContext;
   /** Model for LLM summarization. Defaults to "". */
   summaryModel?: string;
     // the v0.14.x hardcode audit (file not in git; see CHANGELOG.md v0.14.5)
@@ -136,19 +137,17 @@ export interface DreamConfig {
 }
 
 export interface DreamTool {
+  name: string;
   description: string;
-  parameters: {
+  input: {
     type: "object";
     properties: Record<string, { type: string }>;
   };
-  execute: (params?: { dry_run?: boolean }) => Promise<DreamResult>;
+  execute: (params?: { dry_run?: boolean }) => Promise<{ content: string }>;
 }
 
 export interface DreamHooks {
-  [HOOK_TOOL_EXECUTE_AFTER]?: (
-    toolCtx: JSONValue,
-    result: JSONValue,
-  ) => Promise<void>;
+  "execute.after"?: (event: ToolAfterEvent) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

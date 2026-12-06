@@ -69,23 +69,14 @@ import {
 import type { WorkflowStatus } from "../src/types.ts"
 
 // ── Fixture: mock PluginContext with bare-minimum fields and a noop LLM ──
-// The mock is intentionally cheap (no LLM hooks required) — characterization
-// scripts never call `agent()`. If a regression makes the runtime call
-// `client.session.message` during a tiny script, the test will fail with
-// "spy called" rather than produce a green status on a broken invariant.
+// The mock is intentionally cheap (no generation port required) —
+// characterization scripts never call `agent()`. If a regression makes the
+// runtime call `ctx.generate` during a tiny script, the test would get the
+// sentinel text instead of failing silently.
 
 const mockCtx: PluginContext = {
-  projectRoot: tmpDir,
   config: {},
-  client: {
-    session: {
-      message: async () => ({
-        info: { tokens: { input: 0, output: 0 } },
-        content: [{ type: "text", text: "should-not-be-called" }],
-        finalText: "should-not-be-called",
-      }),
-    },
-  },
+  generate: async () => ({ text: "should-not-be-called" }),
 }
 
 const p = new WorkflowPersistence({ dataDir: tmpDir })
@@ -290,13 +281,9 @@ describe("WorkflowRuntime.status", () => {
     // LLM hangs forever (setTimeout never returns).
     const blockingCtx: PluginContext = {
       ...mockCtx,
-      client: {
-        session: {
-          message: async () => {
-            await new Promise(() => {}) // hang forever
-            return { info: { tokens: { input: 0, output: 0 } }, content: [], finalText: "" }
-          },
-        },
+      generate: async () => {
+        await new Promise(() => {}) // hang forever
+        return { text: "" }
       },
     }
     const runtime = new WorkflowRuntime(blockingCtx, { persistence: p })
@@ -359,13 +346,9 @@ describe("WorkflowRuntime.wait", () => {
     // within 50 ms.
     const blockingCtx: PluginContext = {
       ...mockCtx,
-      client: {
-        session: {
-          message: async () => {
-            await new Promise(() => {})
-            return { info: { tokens: { input: 0, output: 0 } }, content: [], finalText: "" }
-          },
-        },
+      generate: async () => {
+        await new Promise(() => {})
+        return { text: "" }
       },
     }
     const runtime = new WorkflowRuntime(blockingCtx, { persistence: p })
@@ -406,13 +389,9 @@ describe("WorkflowRuntime.cancel", () => {
   test("emits workflow:finished with status='cancelled' for a live run and persists 'cancelled'", async () => {
     const blockingCtx: PluginContext = {
       ...mockCtx,
-      client: {
-        session: {
-          message: async () => {
-            await new Promise(() => {})
-            return { info: { tokens: { input: 0, output: 0 } }, content: [], finalText: "" }
-          },
-        },
+      generate: async () => {
+        await new Promise(() => {})
+        return { text: "" }
       },
     }
     const runtime = new WorkflowRuntime(blockingCtx, { persistence: p })
@@ -495,13 +474,9 @@ describe("WorkflowRuntime.resume", () => {
   test("returns {resumed: false, runID} when the run is already in-flight (live guard)", async () => {
     const blockingCtx: PluginContext = {
       ...mockCtx,
-      client: {
-        session: {
-          message: async () => {
-            await new Promise(() => {})
-            return { info: { tokens: { input: 0, output: 0 } }, content: [], finalText: "" }
-          },
-        },
+      generate: async () => {
+        await new Promise(() => {})
+        return { text: "" }
       },
     }
     const runtime = new WorkflowRuntime(blockingCtx, { persistence: p })
@@ -601,13 +576,9 @@ describe("WorkflowRuntime.recoverOrphanedWorkflows", () => {
   test("is a no-op for an in-memory live run (belt-and-suspenders guard)", async () => {
     const blockingCtx: PluginContext = {
       ...mockCtx,
-      client: {
-        session: {
-          message: async () => {
-            await new Promise(() => {})
-            return { info: { tokens: { input: 0, output: 0 } }, content: [], finalText: "" }
-          },
-        },
+      generate: async () => {
+        await new Promise(() => {})
+        return { text: "" }
       },
     }
     const runtime = new WorkflowRuntime(blockingCtx, { persistence: p })

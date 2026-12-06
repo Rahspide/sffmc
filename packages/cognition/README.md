@@ -1,6 +1,6 @@
 # @sffmc/cognition
 
-**Parallel reasoning + structured-workflow skills + plugin health diagnostics for OpenCode.** Three formerly-separate sub-features (`@sffmc/max-mode`, `@sffmc/compose`, `@sffmc/health`) live here as internal sub-folders; the package entry composes them into one plugin via `mergeHooks()`.
+**Parallel reasoning + structured-workflow skills + plugin health diagnostics for OpenCode.** Three formerly-separate sub-features (`@sffmc/max-mode`, `@sffmc/compose`, `@sffmc/health`) live here as internal sub-folders. Each is a native OpenCode v2 plugin with its own id (`sffmc.cognition.max-mode`, `sffmc.cognition.compose`, `sffmc.cognition.health`).
 
 ## What's inside
 
@@ -10,21 +10,36 @@
 
 ## Architecture
 
-- `packages/cognition/src/index.ts` - composes the three sub-features with `mergeHooks()`
-- `packages/cognition/src/max-mode/src/index.ts` - `maxMode()` implementation
-- `packages/cognition/src/compose/src/index.ts` - skill registry
-- `packages/cognition/src/health/src/index.ts` - health tool implementation
+- `packages/cognition/src/index.ts` - re-exports the three sub-feature plugins and lists them in `plugins`
+- `packages/cognition/src/max-mode/src/index.ts` - `sffmc.cognition.max-mode` entry (`/max` prompt hook + one context hook)
+- `packages/cognition/src/compose/src/index.ts` - `sffmc.cognition.compose` entry (`compose_skill` tool)
+- `packages/cognition/src/health/src/index.ts` - `sffmc.cognition.health` entry (`sffmc_health` tool)
 
 ## Install
+
+OpenCode v2 loads directories, and one entry is one plugin with one id.
+Cognition ships three ids, so it takes three entries — the same three that
+`sffmc init` writes:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
 {
   "plugins": [
-    "npm:@sffmc/cognition@^0.15.4"
+    "/path/to/SFFMC/packages/cognition/src/max-mode/src",
+    "/path/to/SFFMC/packages/cognition/src/compose/src",
+    "/path/to/SFFMC/packages/cognition/src/health/src"
   ]
 }
 ```
+
+Each target is a plugin directory: the loader reads `index.ts` (or
+`server.ts`) from it, and that file default-exports `Plugin.define`. A path to
+a file is skipped with a log warning. `packages/cognition/src/index.ts` is an
+aggregator (named exports only) and is not a loadable entry, and neither is the
+package root `packages/cognition` for the same reason. Listing
+`@sffmc/cognition` by name does not work either: a non-absolute entry is
+treated as an npm package to install, and one package can only expose one
+plugin entrypoint — while this one needs three.
 
 ## Skills
 

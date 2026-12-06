@@ -38,14 +38,18 @@ Gives your agent persistent memory across sessions. Indexes project docs (`memor
 
 This plugin is loaded by the SFFMC monorepo's sandbox config. To use standalone:
 
-```ts
+```jsonc
 // ~/.config/opencode/opencode.json
 {
-  "plugin": [
-    "file:///path/to/SFFMC/packages/memory/src/index.ts"
+  "plugins": [
+    "/path/to/SFFMC/packages/memory/src"
   ]
 }
 ```
+
+The entry is the plugin **directory** (it contains `index.ts`); OpenCode v2
+skips a path that points at a file. `./bin/sffmc init --only memory` writes it
+for you.
 
 ## Configuration
 

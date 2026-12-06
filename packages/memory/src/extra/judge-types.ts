@@ -3,8 +3,7 @@
 // Pure types/constants split from judge.ts (M-3 god-decomposition, Wave 3).
 // No runtime logic, no LLM, no orchestration — just shapes + bounds.
 
-import type { RichPluginContext } from "@sffmc/utilities";
-import type { ChatMessage, JSONValue } from "./checkpoint/types.ts";
+import type { ContextEvent, MemoryContext } from "./checkpoint/types.ts";
 
 // ---------------------------------------------------------------------------
 // Public input/result types
@@ -57,8 +56,9 @@ export interface JudgeStreamChunk {
 }
 
 export interface JudgeTool {
+  name: string;
   description: string;
-  parameters: {
+  input: {
     type: "object";
     properties: {
       candidates: {
@@ -71,14 +71,11 @@ export interface JudgeTool {
     };
     required: string[];
   };
-  execute: (input?: JudgeInput) => Promise<JudgeExecuteResult>;
+  execute: (input?: JudgeInput) => Promise<{ content: string }>;
 }
 
 export interface JudgeHooks {
-  "experimental.chat.messages.transform"?: (
-    input: JSONValue,
-    data: { messages: ChatMessage[] },
-  ) => Promise<void>;
+  context?: (event: ContextEvent) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -101,8 +98,8 @@ export interface JudgeConfig {
   rubric: string;
   /** Auto-judge hook: scan messages for EXTRA_JUDGE_CANDIDATES marker. Default false. */
   judge_auto?: boolean;
-  /** PluginContext for LLM calls. Required for real judging. */
-  ctx?: RichPluginContext;
+  /** Plugin context for LLM calls. Required for real judging. */
+  ctx?: MemoryContext;
     // the v0.14.x hardcode migration plan (file not in git; see CHANGELOG.md v0.14.5) §2.5
   /** judge prompt — max number of candidates the judge will accept per call. Also
    *  used as the JSON-Schema `maxItems` for the `candidates` parameter.

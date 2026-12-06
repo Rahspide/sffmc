@@ -1,5 +1,6 @@
-import { describe, it, expect, jest, afterEach } from "bun:test";
+import { describe, it, expect, jest } from "bun:test";
 import * as v from "valibot";
+import type { ToolAfterEvent, ToolErrorLike, ToolResultLike } from "./_fake-v2-ctx.ts";
 import { FailureCounter } from "../src/watchdog/counter.ts";
 import { buildPromotionFragment } from "../src/watchdog/promote.ts";
 import { buildRecoveryVerdict } from "../src/watchdog/verdict.ts";
@@ -127,168 +128,286 @@ describe("buildRecoveryVerdict", () => {
   });
 });
 
-describe("Plugin entry", () => {
-  it("exports default object with id and server function", async () => {
-    const mod = await import("../src/watchdog/index");
-    expect(mod.default).toBeDefined();
-    expect(mod.default.id).toBe("@sffmc/safety");
-    expect(v.is(v.function_(), mod.default.server)).toBe(true);
+
+// ---------------------------------------------------------------------------
+// Native v2 registration + behavioural contracts
+// ---------------------------------------------------------------------------
+
+async function withWatchdog<T>(
+  fn: (fake: import("./_fake-v2-ctx.ts").FakeV2Context) => Promise<T>,
+): Promise<T> {
+  const { registerWatchdog } = await import("../src/watchdog/index.ts");
+  const { createFakeV2Context } = await import("./_fake-v2-ctx.ts");
+  const fake = createFakeV2Context({ directory: "/tmp/test-project" });
+  await registerWatchdog(fake.ctx, fake.signal);
+  try {
+    return await fn(fake);
+  } finally {
+    fake.abort();
+  }
+}
+
+function toolCompleted(result: ToolResultLike, sid = "s1"): ToolAfterEvent {
+  return {
+    tool: "bash",
+    sessionID: sid,
+    agent: "build",
+    messageID: `${sid}-message`,
+    id: `${sid}-call`,
+    codemode: false,
+    input: { command: "run" },
+    status: "completed",
+    result,
+  };
+}
+
+function toolFailed(error: ToolErrorLike, sid = "s1"): ToolAfterEvent {
+  return {
+    tool: "bash",
+    sessionID: sid,
+    agent: "build",
+    messageID: `${sid}-message`,
+    id: `${sid}-call`,
+    codemode: false,
+    input: { command: "run" },
+    status: "error",
+    error,
+  };
+}
+
+async function runContext(fake: import("./_fake-v2-ctx.ts").FakeV2Context, sid: string) {
+  const { makeSessionContext } = await import("./_fake-v2-ctx.ts");
+  const context = makeSessionContext(sid);
+  await fake.runSessionContext(context);
+  return context;
+}
+
+describe("Native watchdog registration", () => {
+  it("registers execute.after, session.context and session.prompt with no command hook", async () => {
+    await withWatchdog(async (fake) => {
+      const names = fake.registeredNames();
+      expect(names.tool).toContain("execute.after");
+      expect(names.session).toContain("context");
+      expect(names.session).toContain("prompt");
+      expect(fake.subscribeRecords[0]?.types).toContain("session.created");
+    });
   });
 
-  it("server returns expected hooks", async () => {
-    const mod = await import("../src/watchdog/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("does NOT flag markdown content containing bare 'error'/'fail' words", async () => {
+    await withWatchdog(async (fake) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const markdown =
+          "# Test Results\n\n## Summary\n- 0 errors\n- 0 failures\n" +
+          "- MUST FAIL: edge case #42\n- error_class_filter: default\nAll tests passed successfully.";
+        await fake.runToolAfter(toolCompleted({ content: markdown }));
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
-    expect(v.is(v.function_(), hooks.event)).toBe(true)
-    expect(v.is(v.function_(), hooks["tool.execute.after"])).toBe(true)
-    expect(v.is(v.function_(), hooks["experimental.chat.system.transform"])).toBe(true)
-    expect(v.is(v.function_(), hooks["command.execute.before"])).toBe(true)
   });
 
-  it("command.execute.before resets on /max", async () => {
-    const mod = await import("../src/watchdog/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("flags a real Error: prefix in completed output", async () => {
+    await withWatchdog(async (fake) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await fake.runToolAfter(toolCompleted({ output: "Error: ENOENT: no such file or directory" }));
+        const failures = warnSpy.mock.calls.filter(
+          (call) => v.is(v.string(), call[1]) && call[1].includes("failure: bash:ERROR:"),
+        );
+        expect(failures).toHaveLength(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
-
-    // No throw on /max
-    await hooks["command.execute.before"]!(
-      { command: "/max", sessionID: "test-sid" },
-    );
   });
 
-  it("event resets counters on session.created", async () => {
-    const mod = await import("../src/watchdog/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("flags long completed output as a likely error dump", async () => {
+    await withWatchdog(async (fake) => {
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await fake.runToolAfter(toolCompleted({ output: "x".repeat(5000) }));
+        const failures = warnSpy.mock.calls.filter(
+          (call) => v.is(v.string(), call[1]) && call[1].includes("failure: bash:UNKNOWN"),
+        );
+        expect(failures).toHaveLength(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
-
-    await hooks.event!({ event: "session.created", sessionID: "new-session" });
-    // No throw means state reset succeeded
   });
 
-  it("ignores filtered error classes", async () => {
-    const mod = await import("../src/watchdog/index");
-    const hooks = await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+  it("ignores filtered error classes (EAGAIN) instead of counting them", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "filtered";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(
+          toolFailed({ _tag: "Tool.Error", message: "EAGAIN: resource temporarily unavailable" }, sid),
+        );
+      }
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(1);
     });
-
-    // fetch_429 is filtered by default — should not increment counter
-    await hooks["tool.execute.after"]!(
-      { tool: "webfetch", sessionID: "s1", callID: "c1" },
-      { output: "fetch_429: rate limited" },
-    );
-    // No throw = ignored
   });
 });
 
-describe("tool.execute.after error detection", () => {
-  let warnSpy: ReturnType<typeof jest.spyOn>;
+describe("Native watchdog instruction contract", () => {
+  it("adds the stuck instruction exactly once after the threshold", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "stuck";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolCompleted({ output: "ENOENT: no such file" }, sid));
+      }
 
-  afterEach(() => {
-    if (warnSpy) warnSpy.mockRestore();
-  });
+      const first = await runContext(fake, sid);
+      expect(first.system).toHaveLength(2);
+      expect(first.system[1].text).toContain("STUCK DETECTED");
+      expect(first.system[1].text).toContain("bash:ENOENT");
+      expect(first.system[1].text).toContain("SWITCH TO DETAILED THINKING");
 
-  async function createHooks() {
-    const mod = await import("../src/watchdog/index");
-    return await mod.default.server({
-      projectRoot: "/tmp/test-project",
-      config: {},
+      const second = await runContext(fake, sid);
+      expect(second.system).toHaveLength(1);
     });
-  }
-
-  it("does NOT flag markdown content containing bare 'error'/'fail' words", async () => {
-    const hooks = await createHooks();
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-
-    const markdown =
-      "# Test Results\n\n" +
-      "## Summary\n" +
-      "- 0 errors\n" +
-      "- 0 failures\n" +
-      "- MUST FAIL: edge case #42\n" +
-      "- error_class_filter: default\n" +
-      "All tests passed successfully.";
-
-    await hooks["tool.execute.after"]!(
-      { tool: "compose_skill", sessionID: "s1", callID: "c1" },
-      { output: markdown },
-    );
-
-    expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it("DOES flag real error messages (Error: prefix)", async () => {
-    const hooks = await createHooks();
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s1", callID: "c1" },
-      { output: "Error: ENOENT: no such file or directory" },
-    );
-
-    // extractErrorType finds "Error:" as leftmost match → "ERROR:"
-    // logger calls console.warn("[watchdog]", message) — check second arg
-    const warnCalls1 = warnSpy.mock.calls.filter(
-      // SAFETY: narrowed by v.is(v.string()) on the line below
-      (c: unknown[]) => v.is(v.string(), c[1]) && c[1].includes("failure: bash:ERROR:"),
-    );
-    expect(warnCalls1.length).toBe(1);
+  it("treats explicit status:error with an unknown message as a failure", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "explicit-error";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolFailed({ _tag: "Tool.Error", message: "unknown" }, sid));
+      }
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+      expect(context.system[1].text).toContain("STUCK DETECTED");
+    });
   });
 
-  it("DOES flag long output (>4096 chars) as a likely error dump", async () => {
-    const hooks = await createHooks();
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+  it("recognises completed errors from metadata, output code and content", async () => {
+    const cases: Array<[string, ToolResultLike]> = [
+      ["metadata", { metadata: { error: true } }],
+      ["code", { output: { code: "ENOENT", message: "not found" } }],
+      ["content", { content: [{ type: "text", text: "EACCES: permission denied" }] }],
+      ["cause", { output: "wrapper failed", metadata: { error: { code: "EACCES" } } }],
+    ];
 
-    // Build a 5000-char string (no error tokens, just length)
-    const long = "x".repeat(5000);
-    expect(long.length).toBeGreaterThan(4096);
-
-    await hooks["tool.execute.after"]!(
-      { tool: "read", sessionID: "s1", callID: "c1" },
-      { output: long },
-    );
-
-    // isToolError returns true for length > 4096 (likely error dump)
-    // extractErrorType finds no token → "UNKNOWN"
-    const warnCalls2 = warnSpy.mock.calls.filter(
-      // SAFETY: narrowed by v.is(v.string()) on the line below
-      (c: unknown[]) => v.is(v.string(), c[1]) && c[1].includes("failure: read:UNKNOWN"),
-    );
-    expect(warnCalls2.length).toBe(1);
+    for (const [name, result] of cases) {
+      await withWatchdog(async (fake) => {
+        const sid = `completed-${name}`;
+        for (let i = 0; i < 3; i++) {
+          await fake.runToolAfter(toolCompleted(result, sid));
+        }
+        const context = await runContext(fake, sid);
+        expect(context.system).toHaveLength(2);
+        expect(context.system[1].text).toContain("STUCK DETECTED");
+      });
+    }
   });
 
-  it("DOES flag throw new Error patterns", async () => {
-    const hooks = await createHooks();
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+  it("keeps a valid code/message when metadata or name is malformed", async () => {
+    const cases: Array<[string, ToolResultLike, string]> = [
+      [
+        "null output metadata",
+        { output: { code: "ENOENT", message: "not found", metadata: null } },
+        "bash:ENOENT",
+      ],
+      [
+        "numeric name",
+        { output: { code: "ENOENT", name: 123 } },
+        "bash:ENOENT",
+      ],
+      [
+        "message with null output metadata",
+        { output: { message: "EACCES: permission denied", metadata: null } },
+        "bash:EACCES",
+      ],
+    ];
 
-    await hooks["tool.execute.after"]!(
-      { tool: "bash", sessionID: "s2", callID: "c2" },
-      { output: "throw new Error('something went wrong') at line 42" },
-    );
-
-    // extractErrorType finds no error-code token → "UNKNOWN"
-    const warnCalls3 = warnSpy.mock.calls.filter(
-      // SAFETY: narrowed by v.is(v.string()) on the line below
-      (c: unknown[]) => v.is(v.string(), c[1]) && c[1].includes("failure: bash:UNKNOWN"),
-    );
-    expect(warnCalls3.length).toBe(1);
+    for (const [name, result, expected] of cases) {
+      await withWatchdog(async (fake) => {
+        const sid = `malformed-diagnostic-${name}`;
+        for (let i = 0; i < 3; i++) {
+          await fake.runToolAfter(toolCompleted(result, sid));
+        }
+        const context = await runContext(fake, sid);
+        expect(context.system).toHaveLength(2);
+        expect(context.system[1].text).toContain("STUCK DETECTED");
+        expect(context.system[1].text).toContain(expected);
+      });
+    }
   });
 
-  it("does NOT flag bare 'fail' in descriptive text", async () => {
-    const hooks = await createHooks();
-    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+  it("recognises a completed 'throw new Error(...)' payload as an error", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "completed-throw";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolCompleted({ output: "throw new Error('boom')" }, sid));
+      }
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+      expect(context.system[1].text).toContain("STUCK DETECTED");
+    });
+  });
 
-    await hooks["tool.execute.after"]!(
-      { tool: "test", sessionID: "s3", callID: "c3" },
-      { output: "failed 1 out of 100" },
-    );
+  it("recognises object.name as the error type", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "completed-name";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolCompleted({ output: { name: "something went wrong" } }, sid));
+      }
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(2);
+      expect(context.system[1].text).toContain("bash:something went wrong");
+    });
+  });
 
-    expect(warnSpy).not.toHaveBeenCalled();
+  it("session.created resets counters so below-threshold errors add no instruction", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "reset";
+      await fake.runToolAfter(toolCompleted({ output: "ENOENT" }, sid));
+      await fake.runToolAfter(toolCompleted({ output: "ENOENT" }, sid));
+      await fake.emit({
+        id: "e1",
+        created: 1,
+        type: "session.created",
+        durable: { aggregateID: sid, seq: 1, version: 1 },
+        data: { sessionID: sid, projectID: "p", location: {}, slug: sid, version: "1" },
+      });
+      await fake.runToolAfter(toolCompleted({ output: "ENOENT" }, sid));
+
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+    });
+  });
+
+  it("admits /max through session.prompt, preserves its text and resets state", async () => {
+    await withWatchdog(async (fake) => {
+      const { makeSessionPrompt } = await import("./_fake-v2-ctx.ts");
+      const sid = "max-reset";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolCompleted({ output: "ENOENT" }, sid));
+      }
+
+      const prompt = makeSessionPrompt(sid, "/max");
+      await fake.runSessionPrompt(prompt);
+      expect(prompt.prompt.text).toBe("/max");
+
+      const context = await runContext(fake, sid);
+      expect(context.system).toHaveLength(1);
+    });
+  });
+
+  it("prepends the recovery verdict to the next successful output", async () => {
+    await withWatchdog(async (fake) => {
+      const sid = "recovery";
+      for (let i = 0; i < 3; i++) {
+        await fake.runToolAfter(toolCompleted({ output: "ENOENT" }, sid));
+      }
+      const success = toolCompleted({ output: "all good" }, sid);
+      await fake.runToolAfter(success);
+      const output = String(success.result.output);
+      expect(output).toContain("✓ Recovered");
+      expect(output).toContain("all good");
+    });
   });
 });

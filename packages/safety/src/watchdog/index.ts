@@ -1,7 +1,17 @@
 import { FailureCounter } from "./counter";
 import { buildPromotionFragment } from "./promote";
 import { buildRecoveryVerdict } from "./verdict";
-import { extractErrorType, isToolError, hasMetadataError, MAX_PATTERN, loadConfig, type PluginContext, createLogger, SESSION_CREATED } from "@sffmc/utilities";
+import {
+  MAX_PATTERN,
+  createLogger,
+  loadConfig,
+  SESSION_CREATED,
+} from "@sffmc/utilities";
+import {
+  classifyError,
+  completedErrorType,
+  type SafetyContext,
+} from "../tool-result";
 import * as v from "valibot";
 
 const log = createLogger("watchdog");
@@ -12,10 +22,8 @@ interface WatchdogConfig {
   promote_model: string | null;
   error_class_filter: string[];
   log_failures: boolean;
-    // the v0.14.x hardcode migration plan (file not in git; see CHANGELOG.md v0.14.5) §2.7
-  /** watchdog log file — how many recent failures to include in the promotion fragment
-   *  injected into the system prompt when a tool gets stuck. Defaults to
-   *  5 (matches the prior hardcoded value). Validation: 1 ≤ x ≤ 50. */
+  /** How many recent failures to include in the promotion fragment injected
+   *  into the session context when a tool gets stuck. Defaults to 5. */
   recentFailuresLimit: number;
 }
 
@@ -25,18 +33,14 @@ export const defaultConfig: WatchdogConfig = {
   promote_model: null,
   error_class_filter: ["fetch_429", "playwright_timeout", "EAGAIN"],
   log_failures: true,
-  // Defaults match the prior hardcoded values — behavior unchanged.
-  recentFailuresLimit: 5,   // watchdog log file
+  recentFailuresLimit: 5,
 };
 
 interface PluginState {
   counter: FailureCounter;
-  config: WatchdogConfig;
   promotedSessions: Set<string>;
   recoveringTools: Map<string, { errorType: string; attempts: number }>;
 }
-
-
 
 function isFiltered(errorType: string, filter: string[]): boolean {
   return filter.some((f) => errorType.toLowerCase().includes(f.toLowerCase()));
@@ -46,74 +50,44 @@ function recoveryKey(sessionID: string, tool: string): string {
   return `${sessionID}::${tool}`;
 }
 
-let loadedLogged = false;
+/** Drop recovery state for one session only; other sessions keep theirs. */
+function clearRecoveringToolsForSession(
+  recoveringTools: Map<string, { errorType: string; attempts: number }>,
+  sessionID: string,
+): void {
+  const prefix = `${sessionID}::`;
+  for (const key of recoveringTools.keys()) {
+    if (key.startsWith(prefix)) recoveringTools.delete(key);
+  }
+}
 
-export const id = "@sffmc/safety"
-export const server = async (ctx: PluginContext) => {
+export async function registerWatchdog(
+  ctx: SafetyContext,
+  signal: AbortSignal,
+): Promise<void> {
   const config = await loadConfig<WatchdogConfig>("watchdog", defaultConfig);
   const state: PluginState = {
     counter: new FailureCounter(config.threshold, config.rolling_window),
-    config,
     promotedSessions: new Set(),
     recoveringTools: new Map(),
   };
 
-  // Resolve the promote-model with a 3-tier fallback chain:
-  //   1. config.promote_model (explicit watchdog.yaml override)
-  //   2. ctx.config?.model    (OpenCode plugin-config override)
-  //   3. "(default)"          (neither set — emit a visible marker instead of
-  //                            an empty value so operators can confirm whether
-  //                            a fallback is actually configured)
-  //
-  // Bug fix v0.14.x: production logs showed `model=` (empty) when both
-  // promote_model was null (default) AND ctx.config.model was undefined.
-  // The empty value made it impossible to tell whether the configured
-  // fallback had loaded correctly or the chain had silently degraded.
+  // 3-tier fallback: explicit watchdog.yaml override → plugin options →
+  // visible "(default)" marker so an unset chain is not logged as empty.
   const model =
-    config.promote_model ||
-    String(ctx.config?.model || "") ||
-    "(default)";
+    config.promote_model || String(ctx.options?.model ?? "") || "(default)";
 
-  if (config.log_failures && !loadedLogged) {
-    loadedLogged = true;
-    log.warn(
-      `loaded, threshold=${config.threshold}, model=${model}`,
-    );
+  if (config.log_failures) {
+    log.warn(`loaded, threshold=${config.threshold}, model=${model}`);
   }
 
-  return {
-    event: async (payload: { event: string; sessionID?: string }) => {
-      if (payload.event === SESSION_CREATED) {
-        const sid = String(payload.sessionID || "");
-        state.counter.resetSession(sid);
-        state.promotedSessions.delete(sid);
-        state.recoveringTools.clear();
-      }
-    },
+  await ctx.tool.hook("execute.after", (event) => {
+    const { tool, sessionID } = event;
 
-    "tool.execute.after": async (
-      toolCtx: { tool: string; sessionID: string; callID: string },
-      result: { title?: string; output?: unknown; metadata?: unknown },
-    ) => {
-      const { tool, sessionID } = toolCtx;
-      const output = result.output ?? result.metadata ?? "";
-
-      // SAFETY: invariant — metadata cast to record for hasMetadataError indexing
-      const meta = result.metadata as { error?: unknown } | undefined;
-      const isError = isToolError(output);
-      const hasErrorFlag = hasMetadataError(meta);
-
-      if (!isError && !hasErrorFlag) {
-        handleSuccess(sessionID, tool, result, state.counter, state.recoveringTools);
-        return;
-      }
-
-      const errorType = extractErrorType(output);
-
-      if (isFiltered(errorType, config.error_class_filter)) {
-        return;
-      }
-
+    if (event.status === "error") {
+      // A status:error event is a failure even when the message is opaque.
+      const errorType = classifyError(event.error);
+      if (isFiltered(errorType, config.error_class_filter)) return;
       handlePromotion(
         sessionID,
         tool,
@@ -124,63 +98,126 @@ export const server = async (ctx: PluginContext) => {
         config.threshold,
         config.log_failures,
       );
-    },
+      return;
+    }
 
-    "experimental.chat.system.transform": async (
-      _input: { sessionID?: string; model?: unknown },
-      data: { system: string[] },
-    ) => {
-      const sid = _input.sessionID || "";
-      if (!state.promotedSessions.has(sid)) return data;
+    const errorType = completedErrorType(event.result);
 
-      const recent = state.counter.getRecentFailures(sid, config.recentFailuresLimit);
-      if (recent.length === 0) return data;
+    if (errorType === null) {
+      const recovery = state.recoveringTools.get(
+        recoveryKey(sessionID, tool),
+      );
+      if (recovery) {
+        const verdict = buildRecoveryVerdict(
+          tool,
+          recovery.errorType,
+          recovery.attempts,
+        );
+        const result = event.result;
+        if (v.is(v.string(), result.output)) {
+          event.result = { ...result, output: `${verdict}\n${result.output}` };
+        } else if (v.is(v.string(), result.content)) {
+          event.result = { ...result, content: `${verdict}\n${result.content}` };
+        } else if (Array.isArray(result.content)) {
+          let injected = false;
+          const content = result.content.map((block) => {
+            if (!injected && block.type === "text" && v.is(v.string(), block.text)) {
+              injected = true;
+              return { ...block, text: `${verdict}\n${block.text}` };
+            }
+            return block;
+          });
+          if (injected) event.result = { ...result, content };
+        }
+        state.recoveringTools.delete(recoveryKey(sessionID, tool));
+      }
+      state.counter.recordSuccess(tool, sessionID);
+      return;
+    }
 
-      const last = recent[recent.length - 1];
-      const fragment = buildPromotionFragment(
+    if (isFiltered(errorType, config.error_class_filter)) return;
+
+    handlePromotion(
+      sessionID,
+      tool,
+      errorType,
+      state.counter,
+      state.promotedSessions,
+      state.recoveringTools,
+      config.threshold,
+      config.log_failures,
+    );
+  });
+
+  // Former experimental.chat.system.transform: append the one-shot promotion
+  // fragment to the session context.
+  await ctx.session.hook("context", (event) => {
+    const sid = String(event.sessionID);
+    if (!state.promotedSessions.has(sid)) return;
+
+    const recent = state.counter.getRecentFailures(
+      sid,
+      config.recentFailuresLimit,
+    );
+    if (recent.length === 0) return;
+
+    const last = recent[recent.length - 1];
+    event.system.push({
+      type: "text",
+      text: buildPromotionFragment(
         last.tool,
         last.errorType,
         config.threshold,
         model,
-      );
-      data.system.push(fragment);
+      ),
+    });
+    state.promotedSessions.delete(sid);
+  });
 
-      state.promotedSessions.delete(sid);
-      return data;
-    },
-
-    "command.execute.before": async (
-      cmdCtx: { command: string; sessionID: string },
-    ) => {
-      if (MAX_PATTERN.test(cmdCtx.command)) {
-        const sid = cmdCtx.sessionID;
-        state.counter.resetSession(sid);
-        state.promotedSessions.delete(sid);
-        state.recoveringTools.clear();
-        if (config.log_failures) {
-          log.warn(`/max escape hatch: all counters reset for session ${sid}`);
-        }
-      }
-    },
-  };
-};
-
-function handleSuccess(
-  sessionID: string,
-  tool: string,
-  result: { output?: unknown },
-  counter: FailureCounter,
-  recoveringTools: Map<string, { errorType: string; attempts: number }>,
-): void {
-  const recovery = recoveringTools.get(recoveryKey(sessionID, tool));
-  if (recovery) {
-    const verdict = buildRecoveryVerdict(tool, recovery.errorType, recovery.attempts);
-    if (v.is(v.string(), result.output)) {
-      result.output = `${verdict}\n${result.output}`;
+  // Former command.execute.before observed /max but never owned it. OpenCode
+  // owns command dispatch; this hook only sees admitted prompt text, so a
+  // /max command that never becomes prompt.text will not reach us. Neither
+  // this composite nor @sffmc/cognition registers /max: both only observed
+  // the v1 command.before, and the v2 command→prompt dispatch path is
+  // unverified across packages.
+  await ctx.session.hook("prompt", (event) => {
+    if (!MAX_PATTERN.test(event.prompt.text.trim())) return;
+    const sid = String(event.sessionID);
+    state.counter.resetSession(sid);
+    state.promotedSessions.delete(sid);
+    clearRecoveringToolsForSession(state.recoveringTools, sid);
+    if (config.log_failures) {
+      log.warn(`/max observed in admitted prompt: counters reset for session ${sid}`);
     }
-    recoveringTools.delete(recoveryKey(sessionID, tool));
+  });
+
+  // Lifecycle loop runs in the background; a rejection must not escape setup.
+  void observeSessionCreated(ctx, signal, state, config);
+}
+
+async function observeSessionCreated(
+  ctx: SafetyContext,
+  signal: AbortSignal,
+  state: PluginState,
+  config: WatchdogConfig,
+): Promise<void> {
+  try {
+    for await (const event of ctx.event.subscribe({
+      types: [SESSION_CREATED] as const,
+      signal,
+    })) {
+      if (event.type !== SESSION_CREATED) continue;
+      const sid = String(event.data.sessionID);
+      state.counter.resetSession(sid);
+      state.promotedSessions.delete(sid);
+      clearRecoveringToolsForSession(state.recoveringTools, sid);
+      if (config.log_failures) log.warn(`session created: counters reset for ${sid}`);
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      log.warn(`session.created subscription ended: ${String(error)}`);
+    }
   }
-  counter.recordSuccess(tool, sessionID);
 }
 
 function handlePromotion(
@@ -199,8 +236,9 @@ function handlePromotion(
   }
   if (counter.shouldPromote(tool, errorType, sessionID)) {
     promotedSessions.add(sessionID);
-    recoveringTools.set(recoveryKey(sessionID, tool), { errorType, attempts: threshold });
+    recoveringTools.set(recoveryKey(sessionID, tool), {
+      errorType,
+      attempts: threshold,
+    });
   }
 }
-
-export default { id, server }

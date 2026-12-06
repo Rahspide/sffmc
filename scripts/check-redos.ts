@@ -21,7 +21,6 @@
 // are validated separately when `getRules()` compiles them (see
 // `shared/src/redact-secrets.ts`); this script only covers the catalogue.
 
-import { resolve } from "node:path"
 import { __listBuiltinRedactionRules } from "../packages/utilities/src/redact-secrets.ts"
 
 type BuiltinRule = {
@@ -37,7 +36,11 @@ interface SafeRegexModule {
 let safeRegexModule: SafeRegexModule
 try {
   // `safe-regex` is a CommonJS module; Bun's interop exposes `default`.
-  safeRegexModule = (await import("safe-regex")) as unknown as SafeRegexModule
+  const imported = await import("safe-regex")
+  if (!(imported.default instanceof Function)) {
+    throw new TypeError("'safe-regex' must expose a callable default export")
+  }
+  safeRegexModule = { default: imported.default }
 } catch (err) {
   console.error("[redos] failed to import 'safe-regex' — install it with `bun add -d safe-regex`")
   console.error("[redos] detail:", err instanceof Error ? err.message : String(err))

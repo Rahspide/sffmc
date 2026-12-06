@@ -1,10 +1,15 @@
 {
   "name": "@sffmc/memory",
-  "version": "0.16.5",
+  "version": "0.17.0",
   "category": "msp",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
   "dependencies": {
+    "@opencode/plugin": "2.4.5",
     "@sffmc/utilities": "workspace:*",
     "chokidar": "^5.0.0",
     "valibot": "^1.4.2",

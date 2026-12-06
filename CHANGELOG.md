@@ -2,6 +2,35 @@
 
 All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 
+## v0.17.0 - OpenCode v2 support (2026-12-06)
+
+### Added
+
+- **`@sffmc/runtime`: MCP calls work again.** The runtime now connects to MCP servers itself, over stdio or streamable HTTP. Servers are declared in `~/.config/SFFMC/workflow.yaml` under `mcp:`, and a workflow calls their tools as `server__tool`; a bare tool name resolves when exactly one server provides it. Connections open on first use, and an unreachable server does not hide the tools of the others.
+- **Package roots load as plugin directories.** Every package declares `exports` for `.`, so a `plugins` entry may point at the package root, not only at its `src/` directory.
+
+### Changed
+
+- **OpenCode v2 support (breaking).** SFFMC now targets OpenCode 2.4.x. Plugins are listed under `plugins`, one **directory** per plugin: safety, memory, runtime, and cognition three times (`max-mode`, `compose`, `health`). The v1 `plugin` key and v1 file entries no longer load. On an OpenCode v1 host, stay on 0.16.5. The exact config is in `docs/install.md`.
+- **`@sffmc/memory` on v2.** Memory, checkpoints, the judge and dream work as before.
+- **`@sffmc/runtime` on v2.** The `workflow` tool works again, resumes runs a crash left behind, and closes them on exit.
+- **`@sffmc/cognition` on v2.** Max-mode, compose and health ship as three plugins. Max-mode's chosen answer lands in the same turn.
+- **`@sffmc/safety` on v2.** Rules, watchdog, auto-max and log-whitelist keep working. EOS-token stripping is gone; stay on 0.16.5 if you need it.
+- **`sffmc init` writes the v2 config.** It adds absolute plugin directories, expands cognition into its three entries, keeps `{"package": ..., "options": {...}}` entries, backs the file up before writing and replaces stale v1 entries; a second run changes nothing. `$OPENCODE_CONFIG` overrides the detected path, and the PowerShell script behaves the same.
+- **A clone installs without manual steps.** The one-liner installs dependencies before it configures OpenCode, so a fresh checkout loads. Installing the plugins by npm package name still fails: the published tarballs declare `@sffmc/utilities` as `workspace:*`, which npm rejects.
+- **Safety asks or denies when it cannot prove an allowance.** If the permission context is too thin to confirm a restrictive rule, the request is denied; an `ask` verdict goes through the host prompt. A plugin that rewrites `permission.effect` can bypass that ceiling.
+- **Log-whitelist filters tool output only.** Finished assistant text is no longer rewritten; the plugin observes it for its own logging.
+- **Install guides describe the v2 loader.** They name directories and the `plugins` key instead of file entries.
+
+### Removed
+
+- **`NoLLMClientError` leaves `@sffmc/utilities`.** The v2 generate API no longer needs it.
+- **v1 compatibility shims leave `@sffmc/utilities`.** `mergeHooks` and the v1 plugin-context helpers are gone; `loadConfig`, event typing and redaction stay. Custom plugins that relied on hook maps must register hooks inside their plugin setup.
+
+### Fixed
+
+- **Safety rules cover the native `shell` tool.** `deny` and `ask` rules written for `bash` now match `shell` too. `allow` entries keep exact-name matching, so one tool cannot widen the other, and a missing command still fails closed.
+
 ## v0.16.5 (2026-08-22)
 
 > Patch release. **No breaking changes.** Security fix in `@sffmc/safety`: two deny

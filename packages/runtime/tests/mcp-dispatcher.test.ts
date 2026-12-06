@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: MIT
 // @sffmc/runtime — see ../../LICENSE
+//
+// Dispatcher tests: the two guards that must not weaken, and the discovery
+// hand-off to the router. The MCP client itself is covered by
+// `mcp-client.test.ts` against real servers; here the router is a fake so the
+// guard behaviour is observed in isolation.
 
 import { describe, it, expect, beforeEach } from "bun:test"
 import { McpDispatcher } from "../src/mcp-dispatcher.ts"
 import type { InternalRunEntry } from "../src/internal-run-entry.ts"
+import type { PluginContext } from "../src/runtime.ts"
+import type { McpServerSpec } from "../src/mcp-types.ts"
+import type { McpToolRouter } from "../src/mcp-registry.ts"
 import type { JsonValue } from "../src/runs.ts"
 
 /** Typed JSON value alias for fixture args — matches the JsonValue the
@@ -55,24 +63,56 @@ function makeEntry(bridge: ReturnType<typeof makeFakeBridge>): InternalRunEntry 
   } as InternalRunEntry
 }
 
-function makeCtxWithTool<R>(toolCall: (n: string, a: Args) => Promise<R>) {
-  // SAFETY: test fixture; the conditional type extracts McpDispatcher's expected getCtx() return type; cast is required because the inline shape only provides the `client.tool.call` surface used by the dispatcher
-  return {
-    client: {
-      tool: { call: toolCall },
+/** Fake router: records calls, returns a canned payload, and can be told to
+ *  fail so the error path is asserted without a server. */
+function makeFakeRouter(tools: readonly string[] = ["alpha__echo", "beta__echo"]) {
+  const calls: Array<{ name: string; args: Args }> = []
+  const router = {
+    listTools: async (): Promise<readonly string[]> => tools,
+    call: async (name: string, args: Args): Promise<JsonValue> => {
+      if (router._failWith !== null) throw new Error(router._failWith)
+      calls.push({ name, args })
+      return { echoed: args }
     },
-  } as ConstructorParameters<typeof McpDispatcher>[0]["getCtx"] extends () => infer C ? C : never
+    close: async (): Promise<void> => {
+      router._closed = true
+    },
+    _calls: calls,
+    _failWith: null as string | null,
+    _closed: false,
+  }
+  return router
+}
+
+function makeDispatcher(
+  router: ReturnType<typeof makeFakeRouter>,
+  opts: {
+    ctx?: PluginContext
+    servers?: McpServerSpec[]
+    onServers?: (servers: readonly McpServerSpec[]) => void
+  } = {},
+): McpDispatcher {
+  return new McpDispatcher({
+    getCtx: () => opts.ctx ?? {},
+    getServers: () => opts.servers ?? [],
+    createRouter: async ({ servers }) => {
+      opts.onServers?.(servers)
+      // The fake router only needs the two methods the dispatcher calls.
+      return router satisfies McpToolRouter
+    },
+  })
+}
+
+const STDIO_SPEC: McpServerSpec = {
+  name: "alpha",
+  transport: { type: "stdio", command: ["true"] },
 }
 
 describe("McpDispatcher", () => {
-  let dispatcher: McpDispatcher
-  let ctx: ReturnType<typeof makeCtxWithTool>
   let entry: InternalRunEntry
   let bridge: ReturnType<typeof makeFakeBridge>
 
   beforeEach(() => {
-    ctx = makeCtxWithTool(async () => "ok")
-    dispatcher = new McpDispatcher({ getCtx: () => ctx })
     bridge = makeFakeBridge()
     entry = makeEntry(bridge)
   })
@@ -80,96 +120,170 @@ describe("McpDispatcher", () => {
   // ── call() ───────────────────────────────────────────────────────────
 
   describe("call", () => {
-    it("dispatches through ctx.client.tool.call and records success", async () => {
-      const result = await dispatcher.call(entry, "myTool", { foo: 1 })
-      expect(result).toBe("ok")
-      expect(bridge._calls).toEqual([{ method: "recordCall", name: "myTool", args: { foo: 1 } }])
+    it("dispatches through the router and records success", async () => {
+      const router = makeFakeRouter()
+      const dispatcher = makeDispatcher(router)
+      const result = await dispatcher.call(entry, "alpha__echo", { foo: 1 })
+      expect(result).toEqual({ echoed: { foo: 1 } })
+      expect(router._calls).toEqual([{ name: "alpha__echo", args: { foo: 1 } }])
+      expect(bridge._calls).toEqual([
+        { method: "recordCall", name: "alpha__echo", args: { foo: 1 } },
+      ])
     })
 
-    it("rejects when budget is exhausted and does not call the SDK", async () => {
+    it("rejects when the budget is exhausted and never touches the router", async () => {
+      const router = makeFakeRouter()
+      const dispatcher = makeDispatcher(router)
       bridge._budgetReject = "MCP budget exceeded: 100 calls"
-      // SAFETY: test fixture; the throwing stub is cast to the toolCall signature to deliberately exercise the budget-reject path (call should never happen)
-      const toolCall = (() => { throw new Error("should not be called") }) as (n: string, a: Args) => Promise<never>
-      const ctx2 = makeCtxWithTool(toolCall)
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/budget exceeded/)
+
+      await expect(dispatcher.call(entry, "alpha__echo", { foo: 1 })).rejects.toThrow(
+        /budget exceeded/,
+      )
+      expect(router._calls).toHaveLength(0)
       expect(bridge._calls[0]?.method).toBe("recordRejected")
       expect(bridge._calls[0]?.reason).toBe("MCP budget exceeded: 100 calls")
     })
 
-    it("rejects on recursion depth and does not call the SDK", async () => {
+    it("rejects on recursion depth and never touches the router", async () => {
+      const router = makeFakeRouter()
+      const dispatcher = makeDispatcher(router)
       bridge._rejectEnter = true
-      // SAFETY: test fixture; the throwing stub is cast to the toolCall signature to deliberately exercise the recursion-reject path (call should never happen)
-      const toolCall = (() => { throw new Error("should not be called") }) as (n: string, a: Args) => Promise<never>
-      const ctx2 = makeCtxWithTool(toolCall)
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/recursion depth limit exceeded/)
+
+      await expect(dispatcher.call(entry, "alpha__echo", { foo: 1 })).rejects.toThrow(
+        /recursion depth limit exceeded/,
+      )
+      expect(router._calls).toHaveLength(0)
       expect(bridge._calls[0]?.method).toBe("recordRejected")
       expect(bridge._calls[0]?.reason).toBe("MCP recursion depth exceeded")
     })
 
-    it("fails closed when ctx.client.tool.call is missing", async () => {
-      // SAFETY: test fixture; partial ctx object exercises the missing-tool-call fallback path; `as any` is the documented escape hatch for partial fake ctx objects
-      const ctx2 = { client: {} } as any
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/no MCP SDK surface/)
-      expect(bridge._calls[0]?.method).toBe("recordError")
+    it("records an error and propagates when the router fails", async () => {
+      const router = makeFakeRouter()
+      router._failWith = "server boom"
+      const dispatcher = makeDispatcher(router)
+
+      await expect(dispatcher.call(entry, "alpha__echo", {})).rejects.toThrow(/server boom/)
+      expect(bridge._calls).toEqual([
+        { method: "recordError", name: "alpha__echo", args: {}, reason: "server boom" },
+      ])
     })
 
-    it("fails closed when ctx.client is missing", async () => {
-      // SAFETY: test fixture; empty ctx exercises the missing-client fallback path; `as any` is the documented escape hatch for fake ctx objects
-      const ctx2 = {} as any
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/no MCP SDK surface/)
-    })
+    it("leaveDispatch runs on success and on failure", async () => {
+      const okRouter = makeFakeRouter()
+      await makeDispatcher(okRouter).call(entry, "alpha__echo", {})
+      expect(bridge._entered).toBe(false)
 
-    it("fails closed when ctx.client.tool is missing", async () => {
-      // SAFETY: test fixture; partial ctx with empty tool exercises the missing-tool fallback path; `as any` is the documented escape hatch
-      const ctx2 = { client: { tool: {} } } as any
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/no MCP SDK surface/)
-    })
-
-    it("records error and propagates SDK failures (non-recursion)", async () => {
-      const ctx2 = makeCtxWithTool(async () => { throw new Error("SDK boom") })
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await expect(d2.call(entry, "myTool", { foo: 1 })).rejects.toThrow(/SDK boom/)
-      expect(bridge._calls[0]?.method).toBe("recordError")
-      expect(bridge._calls[0]?.reason).toBe("SDK boom")
-    })
-
-    it("does NOT recordError when the throw is the 'no MCP SDK surface' guard", async () => {
-      // SAFETY: test fixture; partial ctx exercises the guard-throw path; `as any` is the documented escape hatch
-      const ctx2 = { client: {} } as any
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await d2.call(entry, "myTool", { foo: 1 }).catch(() => {})
-      // recordError is called once (for the guard itself), but we want to
-      // verify the 'no MCP SDK surface' message is NOT double-recorded
-      // by the catch-all branch. Only one recordError call should happen.
-      const errCalls = bridge._calls.filter(c => c.method === "recordError")
-      expect(errCalls).toHaveLength(1)
-      expect(errCalls[0]?.reason).toBe("no MCP SDK surface available")
-    })
-
-    it("leaveDispatch is called on success", async () => {
-      await dispatcher.call(entry, "myTool", { foo: 1 })
+      const failing = makeFakeRouter()
+      failing._failWith = "boom"
+      await makeDispatcher(failing).call(entry, "alpha__echo", {}).catch(() => undefined)
       expect(bridge._entered).toBe(false)
     })
 
-    it("leaveDispatch is called on budget rejection (no enterDispatch call)", async () => {
-      bridge._budgetReject = "MCP budget exceeded: 100 calls"
-      const ctx2 = makeCtxWithTool(async () => "ok")
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await d2.call(entry, "myTool", { foo: 1 }).catch(() => {})
-      // Budget reject happens before enterDispatch, so _entered stays false
+    it("budget rejection happens before enterDispatch", async () => {
+      const dispatcher = makeDispatcher(makeFakeRouter())
+      bridge._budgetReject = "MCP budget exceeded: 1 calls"
+      await dispatcher.call(entry, "alpha__echo", {}).catch(() => undefined)
       expect(bridge._entered).toBe(false)
     })
+  })
 
-    it("leaveDispatch is called on SDK error (finally block)", async () => {
-      const ctx2 = makeCtxWithTool(async () => { throw new Error("SDK boom") })
-      const d2 = new McpDispatcher({ getCtx: () => ctx2 })
-      await d2.call(entry, "myTool", { foo: 1 }).catch(() => {})
-      expect(bridge._entered).toBe(false)
+  // ── list() ───────────────────────────────────────────────────────────
+
+  describe("list", () => {
+    it("returns the router's qualified names", async () => {
+      const dispatcher = makeDispatcher(makeFakeRouter(["a__echo", "b__search"]))
+      expect(await dispatcher.list(entry)).toEqual(["a__echo", "b__search"])
+    })
+
+    it("returns an empty list when router construction fails", async () => {
+      const dispatcher = new McpDispatcher({
+        getCtx: () => ({}),
+        getServers: () => [],
+        createRouter: async () => {
+          throw new Error("cannot connect")
+        },
+      })
+      // `list()` is a discovery read: a broken server must not throw into the
+      // sandbox, it must report "nothing callable".
+      expect(await dispatcher.list(entry)).toEqual([])
+    })
+  })
+
+  // ── discovery hand-off ───────────────────────────────────────────────
+
+  describe("discovery", () => {
+    it("passes the configured servers to the router", async () => {
+      let seen: readonly McpServerSpec[] = []
+      const dispatcher = makeDispatcher(makeFakeRouter(), {
+        servers: [STDIO_SPEC],
+        onServers: (servers) => {
+          seen = servers
+        },
+      })
+      await dispatcher.list(entry)
+      expect(seen).toEqual([STDIO_SPEC])
+    })
+
+    it("drops a server the host reports as disabled", async () => {
+      let seen: readonly McpServerSpec[] = []
+      const dispatcher = makeDispatcher(makeFakeRouter(), {
+        servers: [STDIO_SPEC],
+        ctx: { listHostMcp: async () => [{ name: "alpha", status: { status: "disabled" } }] },
+        onServers: (servers) => {
+          seen = servers
+        },
+      })
+      expect(await dispatcher.list(entry)).toEqual(["alpha__echo", "beta__echo"])
+      // The fake router returns its fixed catalogue regardless; what matters
+      // here is that discovery handed it NO servers.
+      expect(seen).toEqual([])
+    })
+
+    it("keeps servers the host reports as failed (workflow.yaml wins)", async () => {
+      let seen: readonly McpServerSpec[] = []
+      const dispatcher = makeDispatcher(makeFakeRouter(), {
+        servers: [STDIO_SPEC],
+        ctx: { listHostMcp: async () => [{ name: "alpha", status: { status: "failed" } }] },
+        onServers: (servers) => {
+          seen = servers
+        },
+      })
+      await dispatcher.list(entry)
+      expect(seen).toEqual([STDIO_SPEC])
+    })
+
+    it("treats a failing ctx.mcp.list() as 'no opinion'", async () => {
+      let seen: readonly McpServerSpec[] = []
+      const dispatcher = makeDispatcher(makeFakeRouter(), {
+        servers: [STDIO_SPEC],
+        ctx: {
+          listHostMcp: async () => {
+            throw new Error("host mcp offline")
+          },
+        },
+        onServers: (servers) => {
+          seen = servers
+        },
+      })
+      await dispatcher.list(entry)
+      expect(seen).toEqual([STDIO_SPEC])
+    })
+  })
+
+  // ── close() ──────────────────────────────────────────────────────────
+
+  describe("close", () => {
+    it("closes the router and forgets it", async () => {
+      const router = makeFakeRouter()
+      const dispatcher = makeDispatcher(router)
+      await dispatcher.list(entry)
+      await dispatcher.close()
+      expect(router._closed).toBe(true)
+
+      // A close before any router exists is a no-op, and a second close too.
+      const untouched = makeDispatcher(makeFakeRouter())
+      await untouched.close()
+      await untouched.close()
     })
   })
 })
