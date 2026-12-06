@@ -16,6 +16,7 @@ VERBOSE=false
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION=$(jq -r .version "$REPO_ROOT/package.json")
+NPM_CONFIG_REGISTRY="${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org/}"
 
 # -- help --------------------------------------------------------------
 show_help() {
@@ -122,9 +123,8 @@ check_npm_org() {
   if npm org ls sffmc >/dev/null 2>&1; then
     echo -e "  ${GREEN}org 'sffmc' exists${NC}"
   else
-    error "npm org 'sffmc' not found."
-    error "Run: npm org create sffmc"
-    exit 2
+    warn "npm org 'sffmc' is not readable with this token; continuing."
+    warn "The publish will fail if the org or the token's package access is missing."
   fi
 }
 
@@ -171,6 +171,40 @@ plan_publishes() {
 }
 
 # -- publish one package -----------------------------------------------
+# Manifests keep "workspace:*" for local development. npm cannot resolve that
+# protocol, so publish from a staged copy with @sffmc/* dependencies rewritten
+# to the release version.
+stage_package() {
+  local pkg_dir="$1"
+  local stage_dir="$2"
+  mkdir -p "$stage_dir"
+  cp -a "$pkg_dir"/. "$stage_dir"/
+
+  local pkg_json="$stage_dir/package.json"
+  local tmp
+  tmp=$(mktemp)
+  jq --arg v "$VERSION" '
+    def rewrite_internal:
+      if . then
+        with_entries(if (.key | startswith("@sffmc/")) then .value = $v else . end)
+      else . end;
+    if has("dependencies") then .dependencies |= rewrite_internal else . end
+    | if has("devDependencies") then .devDependencies |= rewrite_internal else . end
+    | if has("optionalDependencies") then .optionalDependencies |= rewrite_internal else . end
+    | if has("peerDependencies") then .peerDependencies |= rewrite_internal else . end
+  ' "$pkg_json" > "$tmp"
+  mv "$tmp" "$pkg_json"
+
+  if jq -e '
+    [.dependencies, .devDependencies, .optionalDependencies, .peerDependencies]
+    | map(select(. != null) | to_entries[])
+    | any(.value | tostring | test("^workspace:"))
+  ' "$pkg_json" >/dev/null; then
+    error "staged ${pkg_dir#$REPO_ROOT/}/package.json still contains a workspace: dependency"
+    return 1
+  fi
+}
+
 run_publish() {
   local pkg_dir="$1"
   local pkg_name
@@ -178,23 +212,31 @@ run_publish() {
   local pkg_version
   pkg_version=$(jq -r .version "$pkg_dir/package.json")
 
-    if $DRY_RUN; then
-      info "DRY-RUN: ${pkg_name}@${pkg_version} (in ${pkg_dir#$REPO_ROOT/})"
-      # System npm is broken on this host (MODULE_NOT_FOUND: sigstore in
-      # /usr/lib/node_modules/npm/node_modules/libnpmpublish) and bun publish
-      # does not pick up the scoped _authToken from .npmrc. Use npx to
-      # fetch a working npm@10 on first run (cached afterwards) and pass
-      # --registry so the Chinese mirror in .npmrc does not shadow the
-      # npmjs.org token.
-      if (cd "$pkg_dir" && npx --yes npm@10 publish --dry-run --registry "$NPM_CONFIG_REGISTRY"); then
-        echo -e "  ${GREEN}dry-run OK${NC}"
-      else
-        error "dry-run FAILED for ${pkg_name}"
-        return 1
-      fi
+  local stage_parent
+  stage_parent=$(mktemp -d)
+  local stage_dir="${stage_parent}/pkg"
+  if ! stage_package "$pkg_dir" "$stage_dir"; then
+    rm -rf "$stage_parent"
+    return 1
+  fi
+
+  local result=0
+  if $DRY_RUN; then
+    info "DRY-RUN: ${pkg_name}@${pkg_version} (staged from ${pkg_dir#$REPO_ROOT/})"
+    # System npm is broken on this host (MODULE_NOT_FOUND: sigstore in
+    # /usr/lib/node_modules/npm/node_modules/libnpmpublish) and bun publish
+    # does not pick up the scoped _authToken from .npmrc. Use npx to
+    # fetch a working npm@10 on first run (cached afterwards) and pass
+    # --registry so the mirror in .npmrc does not shadow the npmjs.org token.
+    if (cd "$stage_dir" && npx --yes npm@10 publish --dry-run --registry "$NPM_CONFIG_REGISTRY"); then
+      echo -e "  ${GREEN}dry-run OK${NC}"
     else
-      info "PUBLISH: ${pkg_name}@${pkg_version} (in ${pkg_dir#$REPO_ROOT/})"
-      if (cd "$pkg_dir" && npx --yes npm@10 publish --access public --registry "$NPM_CONFIG_REGISTRY"); then
+      error "dry-run FAILED for ${pkg_name}"
+      result=1
+    fi
+  else
+    info "PUBLISH: ${pkg_name}@${pkg_version} (staged from ${pkg_dir#$REPO_ROOT/})"
+    if (cd "$stage_dir" && npx --yes npm@10 publish --access public --registry "$NPM_CONFIG_REGISTRY"); then
       echo -e "  ${GREEN}published OK${NC}"
       # Force-dist-tag refresh: npm registry sometimes lags the package doc
       # index after publish (tarball is 200 but registry.npmjs.org/<pkg>
@@ -207,9 +249,12 @@ run_publish() {
       fi
     else
       error "publish FAILED for ${pkg_name}"
-      return 1
+      result=1
     fi
   fi
+
+  rm -rf "$stage_parent"
+  return "$result"
 }
 
 # -- main --------------------------------------------------------------
