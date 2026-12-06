@@ -246,21 +246,10 @@ SFFMC follows a **composite pattern**:
 
 ## 🧪 Quality gates
 
-Every commit runs a 7-step gate chain. The `precommit` script runs the same gates locally:
-
-| # | Gate | What it checks |
-|---|---|---|
-| 1 | 📝 **Typecheck** | `bun build --no-bundle` per package |
-| 2 | 🧪 **Test suite** | per-package test run |
-| 3 | 🔗 **Load-order audit** | AST-based hook-conflict detection |
-| 4 | 📢 **Public-content audit** | user-facing docs scanned for internal leaks |
-| 5 | ⚡ **ReDoS audit** | `safe-regex` over the redaction-rules catalogue |
-| 6 | 🚿 **Cleanroom** | banned identifiers, external URLs, workflow-term regex |
-| 7 | 💚 **Health summary** | 13 monorepo diagnostics |
-
-```bash
-bun run precommit   # runs gates 1–7 locally before push
-```
+`bun run precommit` runs the same checks before every commit: typecheck, the
+per-package test suite, the load-order audit, the public-content audit, the
+ReDoS audit, the cleanroom check, and the health summary. What each step
+catches is in [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 > `bun.lock` is regenerated on every version bump to keep workspace pins in sync with manifests.
 

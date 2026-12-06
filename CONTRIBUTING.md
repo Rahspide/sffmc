@@ -85,14 +85,16 @@ python3 scripts/audit-load-order.py
 The pre-commit hook is already configured in `.git/hooks/pre-commit`.
 
 The hook runs `bun run precommit` automatically before every commit.
-`bun run precommit` runs all 5 checks in sequence:
+`bun run precommit` runs these checks in sequence:
 1. `bun run typecheck` (must pass - no type errors across all packages)
-2. `bun run test` (must pass - all SFFMC-scoped tests via `bunfig.toml`)
+2. `bun run test:all` (must pass - every package test file, one run per file)
 3. `python3 scripts/audit-load-order.py` (must show 0 hook conflicts)
-4. `bun run audit:public` (must pass - no public/sensitive content in diffs)
-5. `bun run scripts/run-health.ts` (must pass - `sffmc_health` plugin check)
+4. `bun run audit:public` (must pass - no internal or non-public content in user-facing docs)
+5. `bun run audit:redos` (must pass - redaction rules stay ReDoS-safe)
+6. `bun run check:cleanroom` (must pass - no external plugin refs or internal paths)
+7. `bun run scripts/run-health.ts` (must pass - 13 plugin diagnostics)
 
-Bypass with `git commit --no-verify` (use sparingly - CI will catch it later if remote is set up).
+Bypass with `git commit --no-verify` (use sparingly - CI runs the same chain on pull requests).
 
 ## Local development install
 
@@ -146,7 +148,7 @@ into. Restart OpenCode to load your TypeScript changes.
 ```md
 ## v0.X.Y - Short title (YYYY-MM-DD)
 
-- @sffmc/my-feature (W#) - one-line description
+- @sffmc/my-feature - one-line description
 - Other change
 ```
 
@@ -169,4 +171,4 @@ into. Restart OpenCode to load your TypeScript changes.
 
 ## Release process
 
-See [RELEASE.md](RELEASE.md). v0.16.0 is the current release; future tags may be published per-plugin.
+See [RELEASE.md](RELEASE.md). v0.16.5 is the current release; future tags may be published per-plugin.

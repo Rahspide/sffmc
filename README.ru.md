@@ -242,21 +242,10 @@ SFFMC следует **composite pattern**:
 
 ## 🧪 Quality gates
 
-Каждый коммит прогоняет 7-ступенчатую gate-цепочку. Скрипт `precommit` запускает те же гейты локально:
-
-| # | Gate | Что проверяет |
-|---|---|---|
-| 1 | 📝 **Typecheck** | `bun build --no-bundle` по каждому пакету |
-| 2 | 🧪 **Test suite** | тесты по каждому пакету |
-| 3 | 🔗 **Load-order audit** | AST-детекция конфликтов хуков |
-| 4 | 📢 **Public-content audit** | пользовательские доки сканируются на утечки внутренностей |
-| 5 | ⚡ **ReDoS audit** | `safe-regex` по каталогу redaction-rules |
-| 6 | 🚿 **Cleanroom** | запрещённые идентификаторы, внешние URL, regex по workflow-терминам |
-| 7 | 💚 **Health summary** | 13 диагностик monorepo |
-
-```bash
-bun run precommit   # запускает гейты 1–7 локально перед push
-```
+`bun run precommit` прогоняет те же проверки перед каждым коммитом: typecheck,
+тесты по пакетам, load-order audit, public-content audit, ReDoS audit,
+cleanroom и health summary. Что ловит каждый шаг, описано в
+[CONTRIBUTING.md](./CONTRIBUTING.md).
 
 > `bun.lock` регенерируется на каждый bump версии, чтобы пины в workspace синхронизировались с манифестами.
 
