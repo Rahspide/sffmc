@@ -28,6 +28,7 @@ import {
   type CompiledRule,
 } from "../src/rules/rules";
 import { evaluate } from "../src/rules/gate";
+import { DEFAULT_RULES_YAML } from "../src/rules/default-rules";
 import {
   commandWordPositions,
   anchoredTest,
@@ -926,5 +927,181 @@ describe("Normalization integration — false-allow resistance", () => {
     expect(
       evaluate(compiled, "bash", { command: "ls -la /tmp" }, PROJECT_ROOT).action,
     ).toBe("allow");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `shell` is the native v2 alias of `bash`. Production evaluate(): same rules,
+// same raw/normalized command inspection, symmetric rule matching, fail-closed
+// input handling. The original tool name is never mutated.
+// ---------------------------------------------------------------------------
+
+describe("shell alias — canonical tool identity", () => {
+  const ESC = String.fromCharCode(27);
+  const defaults = compileRules(parseRules(DEFAULT_RULES_YAML)).rules;
+
+  const aliasCases = [
+    ["bash", "eval echo hi", "deny"],
+    ["shell", "eval echo hi", "deny"],
+    ["bash", "echo hi", "allow"],
+    ["shell", "echo hi", "allow"],
+  ] as const;
+  for (const [tool, command, action] of aliasCases) {
+    test(`${tool} ${command} → ${action}`, () => {
+      expect(evaluate(defaults, tool, { command }, PROJECT_ROOT).action).toBe(
+        action,
+      );
+    });
+  }
+
+  test("raw phase applies to shell and reports the raw reason", () => {
+    const result = evaluate(
+      defaults,
+      "shell",
+      { command: `printf "${ESC}[31mrm -rf /${ESC}[0m"` },
+      PROJECT_ROOT,
+    );
+    expect(result.action).toBe("deny");
+    expect(result.reason).toMatch(/raw phase/);
+  });
+
+  const normalizedCases = [
+    ["fullwidth", "ｒｍ -rf /"],
+    ["ansi", `${ESC}[31mrm -rf /${ESC}[0m`],
+    ["continuation", "rm \\\n-rf \\\n/"],
+  ] as const;
+  for (const [label, command] of normalizedCases) {
+    test(`normalized ${label} obfuscation is caught for shell without mutating input`, () => {
+      const args = { command };
+      expect(evaluate(defaults, "shell", args, PROJECT_ROOT).action).toBe("deny");
+      expect(args.command).toBe(command);
+    });
+  }
+
+  test("explicit tool:shell deny/ask rules apply to bash and shell", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        {
+          match: { tool: "shell", command_match: "^blocked\\b" },
+          action: "deny",
+        },
+        {
+          match: { tool: "shell", command_match: "^confirm\\b" },
+          action: "ask",
+        },
+      ],
+    };
+    for (const tool of ["bash", "shell"]) {
+      expect(
+        evaluate(rules, tool, { command: "blocked now" }, PROJECT_ROOT).action,
+      ).toBe("deny");
+      expect(
+        evaluate(rules, tool, { command: "confirm now" }, PROJECT_ROOT).action,
+      ).toBe("ask");
+    }
+  });
+
+  test("tool-only shell rule matches both names, other tools untouched", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [{ match: { tool: "shell" }, action: "ask" }],
+    };
+    expect(evaluate(rules, "bash", {}, PROJECT_ROOT).action).toBe("ask");
+    expect(evaluate(rules, "shell", {}, PROJECT_ROOT).action).toBe("ask");
+    expect(evaluate(rules, "read", {}, PROJECT_ROOT).action).toBe("allow");
+  });
+
+  test("malformed shell command fails closed for restrictive rules", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "shell", command_match: "^rm\\b" }, action: "deny" },
+      ],
+    };
+    const inputs = [{}, { command: null }, { command: 42 }, { command: {} }];
+    for (const input of inputs) {
+      const result = evaluate(rules, "shell", input as never, PROJECT_ROOT);
+      expect(result.action).toBe("deny");
+      expect(result.reason).toMatch(/failing closed/);
+    }
+  });
+
+  test("an allow predicate is not confirmed from a malformed command", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "shell", command_match: "^safe" }, action: "allow" },
+        { match: { tool: "shell" }, action: "deny" },
+      ],
+    };
+    // If the malformed command wrongly satisfied the allow predicate, the
+    // trailing tool-only deny would never be reached.
+    expect(
+      evaluate(rules, "shell", { command: 42 } as never, PROJECT_ROOT).action,
+    ).toBe("deny");
+  });
+
+  test("an allow for one alias name does not shadow a restrictive rule for the other", () => {
+    for (const [allowTool, denyTool] of [
+      ["bash", "shell"],
+      ["shell", "bash"],
+    ] as const) {
+      const rules: Rules = {
+        version: 1,
+        rules: [
+          { match: { tool: allowTool }, action: "allow" },
+          {
+            match: { tool: denyTool, command_match: "^eval\\s+" },
+            action: "deny",
+          },
+        ],
+      };
+      expect(
+        evaluate(rules, allowTool, { command: "eval echo hi" }, PROJECT_ROOT)
+          .action,
+      ).toBe("allow");
+      expect(
+        evaluate(rules, denyTool, { command: "eval echo hi" }, PROJECT_ROOT)
+          .action,
+      ).toBe("deny");
+    }
+  });
+
+  test("command-bearing allow keeps the legacy bash baseline, not native shell", () => {
+    const commandAllow = (tool: string): Rules => ({
+      version: 1,
+      rules: [
+        { match: { tool, command_match: "^eval" }, action: "allow" },
+        { match: { tool }, action: "deny" },
+      ],
+    });
+    // A shell command-bearing allow stays unconfirmed exactly as in BASE, so
+    // the tool-only deny still wins.
+    expect(
+      evaluate(commandAllow("shell"), "shell", { command: "eval echo hi" }, PROJECT_ROOT)
+        .action,
+    ).toBe("deny");
+    // Legacy bash command allow keeps its confirmed allow precedence.
+    expect(
+      evaluate(commandAllow("bash"), "bash", { command: "eval echo hi" }, PROJECT_ROOT)
+        .action,
+    ).toBe("allow");
+  });
+
+  test("path rules keep bash optional-workdir semantics for shell", () => {
+    const rules: Rules = {
+      version: 1,
+      rules: [
+        { match: { tool: "bash", path_outside: PROJECT_ROOT }, action: "deny" },
+      ],
+    };
+    expect(evaluate(rules, "shell", {}, PROJECT_ROOT).action).toBe("allow");
+    expect(
+      evaluate(rules, "shell", { workdir: "/etc" }, PROJECT_ROOT).action,
+    ).toBe("deny");
+    expect(
+      evaluate(rules, "shell", { workdir: 123 } as never, PROJECT_ROOT).action,
+    ).toBe("deny");
   });
 });

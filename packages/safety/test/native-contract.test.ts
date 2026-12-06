@@ -46,9 +46,10 @@ async function bootRules() {
 function beforeEvent(
   input: ToolCallInput | null,
   ids = { sessionID: "s1", messageID: "m1", id: "c1" },
+  tool = "bash",
 ): ToolBeforeEvent {
   return {
-    tool: "bash",
+    tool,
     agent: "build",
     codemode: false,
     ...ids,
@@ -497,6 +498,274 @@ rules:
     } finally {
       await cleanup()
       fake.abort()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Native v2 `shell` is the same command tool as `bash`: canonical identity in
+// the tool-before gate and permission evaluation, actual name in diagnostics.
+// ---------------------------------------------------------------------------
+
+describe("Native shell alias", () => {
+  let shellBackup: string | null = null
+
+  beforeAll(() => {
+    mkdirSync(rulesDir, { recursive: true })
+    shellBackup = existsSync(rulesPath) ? readFileSync(rulesPath, "utf8") : null
+  })
+
+  afterAll(() => {
+    if (shellBackup === null) {
+      if (existsSync(rulesPath)) unlinkSync(rulesPath)
+    } else {
+      writeFileSync(rulesPath, shellBackup)
+    }
+    resetPanicMode()
+  })
+
+  it("denies shell eval and allows a safe shell through the registered gate", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      await expect(
+        fake.runToolBefore(beforeEvent({ command: "eval echo hi" }, undefined, "shell")),
+      ).rejects.toThrow(/DENIED/)
+      await expect(
+        fake.runToolBefore(beforeEvent({ command: "echo hi" }, undefined, "shell")),
+      ).resolves.toBeDefined()
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("denies an uncorrelated shell action under the default restrictive rules", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      const permit = evaluation({ action: "shell", resources: ["some-resource"] })
+      await fake.runPermissionEvaluate(permit)
+      expect(permit.effect).toBe("deny")
+      expect(permit.message).toMatch(/insufficient context/)
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("an explicit tool:shell rule protects an uncorrelated bash action", async () => {
+    writeFileSync(
+      rulesPath,
+      `version: 1
+rules:
+  - match:
+      tool: shell
+      command_match: "^echo"
+    action: deny
+`,
+    )
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      const permit = evaluation({ action: "bash", resources: [] })
+      await fake.runPermissionEvaluate(permit)
+      expect(permit.effect).toBe("deny")
+      expect(permit.message).toMatch(/insufficient context/)
+    } finally {
+      await cleanup()
+      fake.abort()
+      writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+      resetPanicMode()
+    }
+  })
+
+  it("correlates shell and bash in both directions without an uncorrelated deny", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      const shellIds = { sessionID: "s1", messageID: "m1", id: "c1" }
+      await fake.runToolBefore(beforeEvent({ command: "ls -la" }, shellIds, "shell"))
+      const source = { type: "tool" as const, messageID: "m1", id: "c1" }
+
+      const allow = evaluation({ action: "bash", source, effect: "allow" })
+      await fake.runPermissionEvaluate(allow)
+      expect(allow.effect).toBe("allow")
+
+      const ask = evaluation({ action: "bash", source, effect: "ask" })
+      await fake.runPermissionEvaluate(ask)
+      expect(ask.effect).toBe("ask")
+
+      const deny = evaluation({ action: "bash", source, effect: "deny" })
+      await fake.runPermissionEvaluate(deny)
+      expect(deny.effect).toBe("deny")
+
+      const bashIds = { sessionID: "s1", messageID: "m1", id: "c2" }
+      await fake.runToolBefore(beforeEvent({ command: "ls -la" }, bashIds, "bash"))
+      const reverseSource = { type: "tool" as const, messageID: "m1", id: "c2" }
+      const reverse = evaluation({ action: "shell", source: reverseSource, effect: "allow" })
+      await fake.runPermissionEvaluate(reverse)
+      expect(reverse.effect).toBe("allow")
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("a captured distinct wrapper cannot satisfy an uncorrelated shell action", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      const custom = {
+        tool: "wrapper",
+        agent: "build",
+        codemode: false,
+        sessionID: "s1",
+        messageID: "m1",
+        id: "c1",
+        input: {},
+      }
+      await fake.runToolBefore(custom)
+
+      const permit = evaluation({
+        action: "shell",
+        source: { type: "tool", messageID: "m1", id: "c1" },
+        resources: [],
+        effect: "allow",
+      })
+      await fake.runPermissionEvaluate(permit)
+      expect(permit.effect).toBe("deny")
+      expect(permit.message).toMatch(/insufficient context/)
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("shell ask asserts with the actual action and command and propagates rejection", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      fake.setPermissionAssert(async () => {
+        throw new Error("denied by user")
+      })
+
+      const ask = beforeEvent(
+        { command: "chmod 777 /etc" },
+        { sessionID: "s1", messageID: "m1", id: "c1" },
+        "shell",
+      )
+      await expect(fake.runToolBefore(ask)).rejects.toThrow("denied by user")
+      expect(fake.assertInputs).toHaveLength(1)
+      expect(fake.assertInputs[0].action).toBe("shell")
+      expect(fake.assertInputs[0].resources).toContain("chmod 777 /etc")
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("rejects malformed native shell inputs through the registered gate", async () => {
+    writeFileSync(rulesPath, DEFAULT_RULES_YAML)
+    resetPanicMode()
+    const { fake, cleanup } = await bootRules()
+    try {
+      const malformed = [
+        {},
+        { command: 42 },
+        { command: null },
+        null,
+        ["echo hi"],
+        42,
+      ]
+      for (const input of malformed) {
+        await expect(
+          fake.runToolBefore(
+            beforeEvent(input as never, undefined, "shell"),
+          ),
+        ).rejects.toThrow(/DENIED|denied|failing closed/i)
+      }
+    } finally {
+      await cleanup()
+      fake.abort()
+    }
+  })
+
+  it("mixed-name uncorrelated allows cannot shadow a restrictive counterpart", async () => {
+    const configs = [
+      { allow: "shell", deny: "bash" },
+      { allow: "bash", deny: "shell" },
+    ] as const
+    for (const { allow, deny } of configs) {
+      writeFileSync(
+        rulesPath,
+        `version: 1
+rules:
+  - match:
+      tool: ${allow}
+    action: allow
+  - match:
+      tool: ${deny}
+      command_match: "^eval"
+    action: deny
+`,
+      )
+      resetPanicMode()
+      const { fake, cleanup } = await bootRules()
+      try {
+        const permit = evaluation({ action: deny, resources: [] })
+        await fake.runPermissionEvaluate(permit)
+        expect(permit.effect).toBe("deny")
+        expect(permit.message).toMatch(/insufficient context/)
+      } finally {
+        await cleanup()
+        fake.abort()
+      }
+    }
+  })
+
+  it("a correlated allow for one alias name cannot authorize a restrictive action for the other", async () => {
+    const configs = [
+      { captured: "shell", action: "bash", allow: "shell", deny: "bash" },
+      { captured: "bash", action: "shell", allow: "bash", deny: "shell" },
+    ] as const
+    for (const config of configs) {
+      writeFileSync(
+        rulesPath,
+        `version: 1
+rules:
+  - match:
+      tool: ${config.allow}
+    action: allow
+  - match:
+      tool: ${config.deny}
+      command_match: "^eval"
+    action: deny
+`,
+      )
+      resetPanicMode()
+      const { fake, cleanup } = await bootRules()
+      try {
+        const ids = { sessionID: "s1", messageID: "m1", id: "c1" }
+        await fake.runToolBefore(
+          beforeEvent({ command: "eval echo hi" }, ids, config.captured),
+        )
+        const permit = evaluation({
+          action: config.action,
+          source: { type: "tool", messageID: "m1", id: "c1" },
+          effect: "allow",
+        })
+        await fake.runPermissionEvaluate(permit)
+        expect(permit.effect).toBe("deny")
+      } finally {
+        await cleanup()
+        fake.abort()
+      }
     }
   })
 })

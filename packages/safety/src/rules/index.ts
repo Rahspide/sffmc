@@ -7,7 +7,7 @@ import {
   type Rules,
   type CompiledRule,
 } from "./rules";
-import { evaluate, type ToolArgs } from "./gate";
+import { evaluate, canonicalToolName, type ToolArgs } from "./gate";
 import { createLogger, configHome } from "@sffmc/utilities";
 import { existsSync } from "fs";
 import { resolve } from "path";
@@ -127,9 +127,12 @@ export async function registerRules(ctx: SafetyContext): Promise<() => void> {
         if (captured) {
           // The tool call is authoritative: re-evaluate its actual tool and
           // args. A captured-tool allow must not authorize a different
-          // incoming action, so for a differing event.action also apply the
-          // conservative action-named rules below (no resources→command/path
-          // guessing).
+          // incoming action (no resources→command/path guessing). Deny/ask
+          // rules are symmetric across the native `shell`/`bash` alias, but
+          // allow rules are exact-name, so when the incoming action differs
+          // literally while sharing the canonical native command tool,
+          // evaluate the rules again under the action name with the same
+          // inspected input. Any other differing action stays conservative.
           const verdict = evaluate(
             state.rules,
             captured.tool,
@@ -138,7 +141,20 @@ export async function registerRules(ctx: SafetyContext): Promise<() => void> {
           );
           tighten(event, verdict.action, verdict.reason);
           if (event.action !== captured.tool) {
-            applyUncorrelated(event, event.action, state.rules);
+            if (
+              canonicalToolName(event.action) ===
+              canonicalToolName(captured.tool)
+            ) {
+              const aliasedVerdict = evaluate(
+                state.rules,
+                event.action,
+                captured.input,
+                projectRoot,
+              );
+              tighten(event, aliasedVerdict.action, aliasedVerdict.reason);
+            } else {
+              applyUncorrelated(event, event.action, state.rules);
+            }
           }
           return;
         }
@@ -193,8 +209,16 @@ function applyUncorrelated(
 ): void {
   if (action.length === 0) return;
 
+  const canonicalAction = canonicalToolName(action);
   for (const rule of rules) {
-    if (rule.match.tool !== action) continue;
+    // Restrictive rules are symmetric across `shell`/`bash`; allow rules stay
+    // exact-name so an allow for the alias cannot shadow a restrictive rule
+    // for the incoming action.
+    if (
+      canonicalToolName(rule.match.tool) !== canonicalAction ||
+      (rule.action === "allow" && rule.match.tool !== action)
+    )
+      continue;
 
     if (rule.invalid) {
       event.effect = "deny";

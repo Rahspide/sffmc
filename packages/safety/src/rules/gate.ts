@@ -5,10 +5,11 @@ import { normalizeCommand } from "./normalize";
 import { anchoredTest } from "./compileRules";
 
 /** Tool-call arguments relevant to the safety gate. Only the keys the
- *  gate actually inspects (command for `bash`, file paths for
+ *  gate actually inspects (command for `bash`/`shell`, file paths for
  *  `path_outside` checks) are typed; other tool-specific fields are
  *  not part of the gate's contract. */
 export interface ToolArgs {
+  /** Command string of `bash` or the native v2 `shell` alias. */
   command?: string;
   filePath?: string;
   path?: string;
@@ -16,6 +17,18 @@ export interface ToolArgs {
   from?: string;
   to?: string;
   workdir?: string;
+}
+
+/**
+ * Canonical identity for tool names the gate treats alike. The native v2
+ * `shell` tool exposes the same command contract as `bash`, so RESTRICTIVE
+ * rules (deny/ask) written for either name apply to both. Allow rules keep
+ * exact-name matching to prevent cross-name widening; callers must pair this
+ * canonical comparison with the exact-name guard for `allow`. Every other
+ * name is returned unchanged — custom tools keep their own identity.
+ */
+export function canonicalToolName(toolName: string): string {
+  return toolName === "shell" ? "bash" : toolName;
 }
 
 /**
@@ -67,7 +80,11 @@ export function evaluate(
     //
     // Mutating fresh locals (not the caller's object) keeps the API
     // total without side effects on the caller's args.
-    const isBash = toolName === "bash" && v.is(v.string(), args?.command);
+    // `shell` is the native v2 alias of `bash`: same command contract,
+    // same inspection. Every other tool keeps its own identity.
+    const canonicalTool = canonicalToolName(toolName);
+    const isBash =
+      canonicalTool === "bash" && v.is(v.string(), args?.command);
     // SAFETY: `isBash` guard above guarantees `args?.command` is a string; the non-null assertion + cast re-state the documented command-string shape
     const rawCommand = isBash ? (args!.command as string) : null;
     const normalizedArgs = isBash
@@ -79,7 +96,15 @@ export function evaluate(
       : rulesInput;
 
     for (const rule of compiled) {
-      if (rule.match.tool !== toolName) continue;
+      // Deny/ask are symmetric across the `bash`/`shell` alias: a restrictive
+      // rule for either name applies to both. Allow entries keep exact-name
+      // matching, so a `shell` allow can never widen a `bash` call (or the
+      // reverse) and shadow a later restrictive rule.
+      if (
+        canonicalToolName(rule.match.tool) !== canonicalTool ||
+        (rule.action === "allow" && rule.match.tool !== toolName)
+      )
+        continue;
 
       // A restrictive rule that failed to compile is kept so it can fail
       // closed here. Dropping it during compile silently allowed the call.
@@ -91,7 +116,14 @@ export function evaluate(
       }
 
       if (rule.commandMatch) {
-        if (isBash) {
+        // Command-conditioned allow is a legacy-bash capability (BASE): it is
+        // confirmed only when the incoming tool is literally `bash`. A native
+        // `shell` command-bearing allow cannot be confirmed, so it falls
+        // through to the skip below and never newly authorizes a shell call.
+        // Restrictive deny/ask still inspect the actual shell command.
+        const canInspectCommand =
+          isBash && (rule.action !== "allow" || toolName === "bash");
+        if (canInspectCommand) {
           const phase = rule.commandMatch.phase ?? "normalized";
           if (phase === "raw") {
             if (
@@ -120,7 +152,8 @@ export function evaluate(
         }
         // The rule matches this tool but its required command cannot be
         // inspected. A restrictive rule must fail closed; an allow rule
-        // cannot be confirmed, so keep looking.
+        // cannot be confirmed, so keep looking (no bad-input message for an
+        // unconfirmed native-shell command-bearing allow).
         if (rule.action === "allow") continue;
         return {
           action: "deny",
@@ -142,10 +175,10 @@ export function evaluate(
           };
         }
         if (scan.paths.length === 0) {
-          // `bash` has no required path argument (workdir is optional), so an
-          // omitted workdir is allowed. Other tools with a restrictive path
-          // rule fail closed when the path is absent.
-          if (rule.action === "allow" || toolName === "bash") continue;
+          // `bash`/`shell` have no required path argument (workdir is
+          // optional), so an omitted workdir is allowed. Other tools with a
+          // restrictive path rule fail closed when the path is absent.
+          if (rule.action === "allow" || canonicalTool === "bash") continue;
           return {
             action: "deny",
             reason: `cannot inspect path for "${toolName}" — failing closed`,
