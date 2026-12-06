@@ -159,16 +159,17 @@ confirmation prompt.
 ## Pinning a specific version
 
 By default the one-liner installs the `main` branch. Pin a version with the
-`SFFMC_VERSION` env var:
+`SFFMC_VERSION` env var (tags up to `v0.16.5` are the v1-compatible line and do
+not load on OpenCode v2):
 
 ```bash
-SFFMC_VERSION=v0.16.3 curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+SFFMC_VERSION=v0.16.5 curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 ```
 
 Or override the install directory:
 
 ```bash
-SFFMC_INSTALL_DIR=/opt/sffmc SFFMC_VERSION=v0.16.3 curl -fsSL ... | sh
+SFFMC_INSTALL_DIR=/opt/sffmc SFFMC_VERSION=v0.16.5 curl -fsSL ... | sh
 ```
 
 ## Verify

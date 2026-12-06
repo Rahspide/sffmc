@@ -14,7 +14,6 @@
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
-[![Tests](https://img.shields.io/badge/tests-1946%20passing-22c55e?logo=vitest&logoColor=22c55e)](./CONTRIBUTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
 
@@ -27,15 +26,21 @@
 ## ⚡ TL;DR
 
 ```bash
-# 1. Установи все 5 пакетов
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+# 0. Нужен OpenCode 2.4.x, bun и jq
+# 1. Клонируй репозиторий
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 
-# 2. Добавь в ~/.config/opencode/opencode.json
+# 2. Если конфига ещё нет, создай его и дай CLI дописать плагины
+test -f ~/.config/opencode/opencode.json || { mkdir -p ~/.config/opencode && echo '{}' > ~/.config/opencode/opencode.json; }
+./bin/sffmc init --yes
+
 # 3. Перезапусти OpenCode
 # 4. Проверь
+./bin/sffmc doctor
 ```
 
-Готово. Без форка, без патчей, без пересборки.
+`init` пишет ключ `plugins` с шестью **каталогами** плагинов: safety, memory, runtime и cognition трижды (это три плагина с тремя id). В сессии инструмент `sffmc_health` прогоняет 13 диагностик. Готово. Без форка, без патчей, без пересборки. Полный гайд: [docs/install.md](./docs/install.md).
 
 ---
 
@@ -133,9 +138,12 @@ FTS5-поиск, checkpoint-журналирование, dream-консолид
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
-cd ~/.sffmc/plugins/sffmc && bun install
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 ./bin/sffmc init --yes
 ```
+
+`init` требует `jq` и существующий `~/.config/opencode/opencode.json`; если
+OpenCode ещё не запускался, создай пустой файл (`echo '{}' > ...`).
 
 OpenCode v2 читает ключ `plugins`, и каждая запись — **директория**, чей
 `index.ts` экспортирует плагин по умолчанию. `init` дописывает шесть записей:
@@ -161,11 +169,11 @@ safety, memory, runtime и cognition трижды, потому что у cognit
 
 Перезапусти OpenCode. Проверь установку:
 
-```
-/sffmc_health
+```bash
+./bin/sffmc doctor
 ```
 
-В терминале должны пробежать 13 диагностик. ✅
+В сессии инструмент `sffmc_health` прогоняет 13 диагностик. ✅
 
 ### Вариант B — one-liner (клонирует репо + авто-конфигурирует)
 
@@ -177,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Целевую ветку можно переопределить через `SFFMC_VERSION=v0.16.3`.
+Скрипт клонирует репо, ставит зависимости (`bun install`), запускает `sffmc init` и правит `opencode.json` за тебя. Ветку или тег можно переопределить через `SFFMC_VERSION` (теги до `v0.16.5` относятся к линии, совместимой с v1).
 
 ### Вариант C — из исходников
 
@@ -234,19 +242,20 @@ SFFMC следует **composite pattern**:
 
 ## 🧪 Quality gates
 
-Каждый коммит прогоняет 6-ступенчатую gate-цепочку. Скрипт `precommit` запускает те же гейты локально:
+Каждый коммит прогоняет 7-ступенчатую gate-цепочку. Скрипт `precommit` запускает те же гейты локально:
 
 | # | Gate | Что проверяет |
 |---|---|---|
-| 1 | 🚿 **Cleanroom** | Запрещённые идентификаторы, внешние URL, regex по workflow-терминам |
-| 2 | ⚡ **ReDoS audit** | `safe-regex` по каталогу redaction-rules |
+| 1 | 📝 **Typecheck** | `bun build --no-bundle` по каждому пакету |
+| 2 | 🧪 **Test suite** | тесты по каждому пакету |
 | 3 | 🔗 **Load-order audit** | AST-детекция конфликтов хуков |
-| 4 | 🧪 **Test suite** | 1946 тестов в 109 файлах |
-| 5 | 💚 **Health summary** | 13 диагностик monorepo |
-| 6 | 📝 **Typecheck** | `bun build --no-bundle` |
+| 4 | 📢 **Public-content audit** | пользовательские доки сканируются на утечки внутренностей |
+| 5 | ⚡ **ReDoS audit** | `safe-regex` по каталогу redaction-rules |
+| 6 | 🚿 **Cleanroom** | запрещённые идентификаторы, внешние URL, regex по workflow-терминам |
+| 7 | 💚 **Health summary** | 13 диагностик monorepo |
 
 ```bash
-bun run precommit   # запускает гейты 1–6 локально перед push
+bun run precommit   # запускает гейты 1–7 локально перед push
 ```
 
 > `bun.lock` регенерируется на каждый bump версии, чтобы пины в workspace синхронизировались с манифестами.

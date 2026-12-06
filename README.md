@@ -14,7 +14,6 @@
 [![GitHub release](https://img.shields.io/github/v/release/Rahspide/sffmc?color=f59e0b&label=release&logo=github)](https://github.com/Rahspide/sffmc/releases/latest)
 [![npm](https://img.shields.io/npm/v/@sffmc/runtime?color=f59e0b&label=%40sffmc&logo=npm)](https://www.npmjs.com/package/@sffmc/runtime)
 [![Bun](https://img.shields.io/badge/runtime-bun%201.4.0-f472b6?logo=bun&logoColor=f472b6)](https://bun.sh)
-[![Tests](https://img.shields.io/badge/tests-1946%20passing-22c55e?logo=vitest&logoColor=22c55e)](./CONTRIBUTING.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
 [![Stars](https://img.shields.io/github/stars/Rahspide/sffmc?color=f59e0b&logo=github)](https://github.com/Rahspide/sffmc/stargazers)
 
@@ -27,15 +26,21 @@
 ## ⚡ TL;DR
 
 ```bash
-# 1. Install all five packages
-npm install -g @sffmc/runtime @sffmc/cognition @sffmc/memory @sffmc/safety @sffmc/utilities
+# 0. Requires OpenCode 2.4.x, bun and jq
+# 1. Clone the repo
+git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 
-# 2. Add to ~/.config/opencode/opencode.json
+# 2. Create the config if you have none, then let the CLI add the plugins
+test -f ~/.config/opencode/opencode.json || { mkdir -p ~/.config/opencode && echo '{}' > ~/.config/opencode/opencode.json; }
+./bin/sffmc init --yes
+
 # 3. Restart OpenCode
 # 4. Verify
+./bin/sffmc doctor
 ```
 
-That's it. No fork, no patches, no rebuild.
+`init` writes the `plugins` key with six plugin **directories**: safety, memory, runtime, and cognition three times (it is three plugins with three ids). In a session, the `sffmc_health` tool runs 13 diagnostics. That's it. No fork, no patches, no rebuild. Full guide: [docs/install.md](./docs/install.md).
 
 ---
 
@@ -133,9 +138,12 @@ Clone the repo and let the CLI write the config:
 
 ```bash
 git clone https://github.com/Rahspide/sffmc.git ~/.sffmc/plugins/sffmc
-cd ~/.sffmc/plugins/sffmc && bun install
+cd ~/.sffmc/plugins/sffmc && bun install --frozen-lockfile
 ./bin/sffmc init --yes
 ```
+
+`init` needs `jq` and an existing `~/.config/opencode/opencode.json`; create an
+empty one first (`echo '{}' > ...`) if you have never run OpenCode.
 
 OpenCode v2 reads the `plugins` key and every entry is a **directory** whose
 `index.ts` default-exports a plugin. `init` appends six of them — safety,
@@ -161,11 +169,11 @@ npm packages by name does not work yet — the published tarballs still carry a
 
 Restart OpenCode. Verify the install:
 
-```
-/sffmc_health
+```bash
+./bin/sffmc doctor
 ```
 
-You should see 13 diagnostics run in the terminal. ✅
+In a session, the `sffmc_health` tool runs 13 diagnostics. ✅
 
 ### Option B — one-liner (clones repo + auto-configures)
 
@@ -177,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
 irm https://raw.githubusercontent.com/Rahspide/sffmc/main/install.ps1 | iex
 ```
 
-The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch with `SFFMC_VERSION=v0.16.3`.
+The script clones the repo, runs `sffmc init`, and edits `opencode.json` for you. Override the target branch or tag with `SFFMC_VERSION` (tags up to `v0.16.5` are the v1-compatible line).
 
 ### Option C — from source
 
@@ -238,19 +246,20 @@ SFFMC follows a **composite pattern**:
 
 ## 🧪 Quality gates
 
-Every commit runs a 6-step gate chain. The `precommit` script runs the same gates locally:
+Every commit runs a 7-step gate chain. The `precommit` script runs the same gates locally:
 
 | # | Gate | What it checks |
 |---|---|---|
-| 1 | 🚿 **Cleanroom** | Banned identifiers, external URLs, workflow-term regex |
-| 2 | ⚡ **ReDoS audit** | `safe-regex` over the redaction-rules catalogue |
+| 1 | 📝 **Typecheck** | `bun build --no-bundle` per package |
+| 2 | 🧪 **Test suite** | per-package test run |
 | 3 | 🔗 **Load-order audit** | AST-based hook-conflict detection |
-| 4 | 🧪 **Test suite** | 1946 tests across 109 files |
-| 5 | 💚 **Health summary** | 13 monorepo diagnostics |
-| 6 | 📝 **Typecheck** | `bun build --no-bundle` |
+| 4 | 📢 **Public-content audit** | user-facing docs scanned for internal leaks |
+| 5 | ⚡ **ReDoS audit** | `safe-regex` over the redaction-rules catalogue |
+| 6 | 🚿 **Cleanroom** | banned identifiers, external URLs, workflow-term regex |
+| 7 | 💚 **Health summary** | 13 monorepo diagnostics |
 
 ```bash
-bun run precommit   # runs gates 1–6 locally before push
+bun run precommit   # runs gates 1–7 locally before push
 ```
 
 > `bun.lock` is regenerated on every version bump to keep workspace pins in sync with manifests.
