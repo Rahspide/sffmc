@@ -7,9 +7,14 @@ All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 ### Added
 
 - **Packages declare `exports`.** Every package manifest now maps `.` to `./src/index.ts` (plus `./package.json`). A package root can therefore serve as a plugin directory: the v2 loader resolves `name` + `exports` to that file, and no consumer needs a deep import into `src/`.
+- **`@sffmc/runtime`: own MCP client.** The v2 plugin context exposes no host tool-call API, so MCP calls failed closed after the v2 port. The runtime now connects to MCP servers itself: stdio (a child process speaking newline-delimited JSON-RPC 2.0) and streamable HTTP (JSON or SSE responses, `MCP-Protocol-Version` header, session id echo). Servers are declared in `~/.config/SFFMC/workflow.yaml` under `mcp:`; tools are addressed as `server__tool`, and a bare name resolves only when exactly one server has it. Connections are lazy, each call has its own timeout, reconnects back off, and a dead server never hides a live one's tools.
 
 ### Changed
 
+- **OpenCode v2 plugin API (breaking).** All four plugin packages now target the v2 plugin SDK (`@opencode/plugin` 2.4.x): one `Plugin.define({ id, setup })` entry per plugin, registered in `opencode.json` under the `plugins` key. Six plugin directories: `@sffmc/safety`, `@sffmc/memory`, `@sffmc/runtime`, and `@sffmc/cognition` as three plugins (`max-mode`, `compose`, `health`). The v1 entry points (single-file `index.ts` entries, `server()` setup, hook maps, the v1 `plugin` config key) are gone. On an OpenCode v1 host, stay on the published v0.16.5 release. The install shape lives in `docs/install.md`.
+- **@sffmc/memory: native OpenCode v2 support.** One `Plugin.define` entry; memory, checkpoint, judge and dream register through the v2 context.
+- **@sffmc/runtime: native OpenCode v2 support.** One `Plugin.define` entry: setup loads `workflow.yaml`, recovers orphaned workflows, registers the `workflow` tool through `ctx.tool.transform`; teardown closes live runs and the database. Tool results use the v2 `{ content }` envelope.
+- **@sffmc/cognition: three native v2 plugins.** `max-mode` and `compose` become `Plugin.define` entries (`sffmc.cognition.max-mode`, `sffmc.cognition.compose`); `health` keeps its id. Max-mode injects its winner through one `ctx.session.hook("context")` callback instead of the v1 system/messages transform pair.
 - **`sffmc init` writes the OpenCode v2 config shape.** The CLI now emits the `plugins` key with absolute plugin **directories** (a file path is skipped by the v2 loader), and expands cognition into its three plugin ids: `max-mode`, `compose`, `health`. Entries may also be `{"package": ..., "options": {...}}`; those are preserved. Re-running `init` is a no-op, the previous config is backed up before a write, stale v1 `src/index.ts` entries are replaced, and `$OPENCODE_CONFIG` overrides auto-detection. The same changes apply to `bin/sffmc.ps1`.
 - **Install scripts install workspace dependencies.** `install.sh` and `install.ps1` run `bun install --frozen-lockfile` after cloning or updating; without it a fresh clone cannot resolve `valibot`, `yaml`, `chokidar`, `quickjs-emscripten` or `@sffmc/utilities`, and no plugin loads.
 - **Install documentation matches the v2 loader.** `docs/install.md`, `docs/getting-started.md`, `CONTRIBUTING.md`, the READMEs and `packages/cognition/README.md` describe directories rather than files, the `plugins` key, the three cognition entries, and the current limit of installing by npm package name: published tarballs still declare `"@sffmc/utilities": "workspace:*"`, which npm rejects.
@@ -21,6 +26,11 @@ All notable changes to SFFMC are documented here. Dates use `YYYY-MM-DD`.
 ### Removed
 
 - **`NoLLMClientError` removed from `@sffmc/utilities`.** Nothing has thrown or caught it since the v2 generate API replaced `client.session.message()`, so the class and its barrel export are gone.
+- **v1 compatibility shims removed from `@sffmc/utilities`.** `mergeHooks` and the v1 plugin-context helpers are gone; the SDK keeps `loadConfig`, event typing, redaction and the other shared primitives. v1-style hook maps must move to `Plugin.define`.
+
+### Fixed
+
+- **@sffmc/safety: `shell` tool now covered by restrictive rules.** The native v2 `shell` tool carries the same command string as `bash`, so `deny`/`ask` rules written for either name apply to both in the gate and in permission evaluation. `allow` entries keep exact-name matching: a `shell` allow cannot widen or shadow a `bash` rule, or the reverse. A missing or non-string required command still fails closed.
 
 ## v0.16.5 (2026-08-22)
 
