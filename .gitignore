@@ -26,7 +26,7 @@ dependencies/
 # Ignore auto-generated codemap files (maintained by codemap tool)
 **/codemap.md
 .codegraph/
-# Internal harness: cloned dependency sources and manifests are local only.
+# Cloned dependency sources and their manifests are local only.
 .slim/
 
 # Internal process artifacts (move to ~/.superpowers/sdd/<project>/)
