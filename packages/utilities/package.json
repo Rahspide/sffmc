@@ -34,7 +34,7 @@
     "package.json",
     "src/**/*.ts"
   ],
-  "description": "Shared SDK library for SFFMC plugins — loadConfig, mergeHooks, EventBus, FsOps, redactSecrets. Not a plugin entry; consumed via workspace:* by the other 4 packages.",
+  "description": "Shared library for SFFMC plugins: config loading, filesystem helpers and secret redaction.",
   "keywords": [
     "sffmc",
     "opencode",
