@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SFFMC — one-liner install for Linux / macOS
-# Usage: curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/Rahspide/sffmc/main/install.sh | bash
 #        (requires SSH key on GitHub OR SFFMC_GITHUB_TOKEN env var for non-interactive runs)
 #
 # Defaults (override via env vars):
@@ -50,7 +50,7 @@ info "Git         : ${git_ver}"
 
 # --- preflight: non-interactive auth -------------------------------
 if [ ! -t 0 ] && [ -z "${SFFMC_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}" ] && ! command -v ssh >/dev/null 2>&1; then
-  err "Running non-interactively (curl | sh). You need either:"
+  err "Running non-interactively (curl | bash). You need either:"
   err "  1. SSH key set up with GitHub (https://docs.github.com/en/authentication/connecting-to-github-with-ssh)"
   err "  2. GITHUB_TOKEN set: curl -fsSL ... | SFFMC_GITHUB_TOKEN=<your-token> sh"
   exit 1
